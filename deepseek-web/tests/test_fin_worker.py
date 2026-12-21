@@ -18,6 +18,12 @@ class ReusableBrowser(FakeBrowser):
     def __init__(self, path):
         super().__init__(path)
         self.starts = 0
+        self.sent_requests = []
+        self.supports_attachments = True
+
+    def send(self, request, prepared, stop, progress):
+        self.sent_requests.append(request)
+        return super().send(request, prepared, stop, progress)
 
     def verify(self, stop):
         if self.session is None:
@@ -75,18 +81,23 @@ class FinanceWorkerTests(unittest.TestCase):
                 worker.marker = uuid4()
                 with patch.dict(os.environ,{"TMPDIR":tmp,"FINBRIDGE_ENABLED":"false"}):
                     bridge = Integration(worker,parse_request)
-                    original = {"v":1,"id":str(uuid4()),"generation":str(uuid4()),"kind":"text",
+                    original = {"v":1,"id":str(uuid4()),"generation":str(uuid4()),"kind":"vision",
                                 "op":"submit","prompt":"Описание витрины","files":[]}
-                    job = Job(original,(),time.monotonic())
+                    job = Job(original,(b"synthetic attachment",),time.monotonic())
                     sent = []
                     state,text = bridge.execute(job,lambda:True,lambda:sent.append(True))
                     self.assertEqual(state,"completed")
                     self.assertTrue(text)
                     self.assertEqual(sent,[True])
+                    self.assertEqual(list(root.glob("llmchat-attachments-*")),[])
+                    self.assertEqual(list(bridge.root.glob("attachments-*")),[])
                 self.assertTrue(worker.health()["browserWarm"])
                 self.assertIs(browser.session,session)
                 self.assertEqual(browser.starts,1)
                 self.assertEqual(browser.send_count,1)
+                self.assertTrue(browser.sent_requests[0].deep_think)
+                self.assertFalse(browser.sent_requests[0].web_search)
+                self.assertEqual(browser.sent_requests[0].attachment_names,("p001.jpg",))
             finally:
                 worker.shutdown()
 

@@ -17,6 +17,10 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+def finance_attachment_root():
+    return Path("/dev/shm") / f"llmchat-finbridge-{os.getuid()}"
+
+
 DEEPSEEK_URL = "https://chat.deepseek.com/"
 LOG = logging.getLogger("deepseek-web")
 CHAT_PATH = "/a/chat/s/"
@@ -434,6 +438,9 @@ class Browser:
         options.accept_insecure_certs = False
         options.page_load_strategy = "eager"
         options.set_preference("intl.accept_languages", "en-US,en")
+        if os.getenv("FINBRIDGE_ENABLED")=="true":
+            options.set_preference("browser.cache.disk.enable", False)
+            options.set_preference("browser.cache.offline.enable", False)
         options.add_argument("-profile")
         options.add_argument(str(self.profile))
         options.add_argument("-headless")
@@ -686,7 +693,9 @@ class Browser:
 
     @staticmethod
     def _attachment_paths(request):
-        root = Path(os.environ.get("TMPDIR", "/tmp")) / f"llmchat-attachments-{request.attachment_batch_id}"
+        parent = (finance_attachment_root() if request.source=="finance" and os.getenv("FINBRIDGE_ENABLED")=="true"
+                  else Path(os.environ.get("TMPDIR", "/tmp")))
+        root = parent / f"llmchat-attachments-{request.attachment_batch_id}"
         try:
             private_directory(root)
             paths = []

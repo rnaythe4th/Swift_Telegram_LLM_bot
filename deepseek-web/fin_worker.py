@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from browser import finance_attachment_root
 from fin_bridge import Dispatcher, Server, Turns
 from heavy_resources import participating
 
@@ -48,7 +49,19 @@ class Integration:
                 continue
         self.enabled = os.getenv("FINBRIDGE_ENABLED")=="true"
         self.dispatcher = self.server = None
+        self.attachment_root = parent
         if self.enabled:
+            # Firefox needs a real path for upload, but receipt bytes must not reach persistent storage.
+            if not Path("/dev/shm").is_mount():
+                raise PermissionError("finance requires a RAM attachment mount")
+            self.attachment_root = finance_attachment_root()
+            self.attachment_root.mkdir(mode=0o700,exist_ok=True)
+            private(self.attachment_root,True)
+            for directory in self.attachment_root.glob("llmchat-attachments-*"):
+                UUID(directory.name.removeprefix("llmchat-attachments-"))
+                private(directory,True)
+                shutil.rmtree(directory)
+
             if worker.idle_seconds is not None or not worker.heavy_gate or getattr(worker.browser,"is_api",False):
                 raise ValueError("finance requires shared browser with no idle timer")
             protected = Path(os.environ["FINBRIDGE_PRIVATE_MOUNT"]).resolve()
@@ -162,7 +175,7 @@ class Integration:
         names = [f"p{i+1:03}.jpg" for i in range(len(job.blocks))]
         payload = {"version":1,"operationID":str(operation),"accountEpoch":self.epoch,
                    "accountMarker":str(worker.marker),"prompt":job.prompt,
-                   "deepThink":job.kind=="news","webSearch":False,"attachmentNames":names}
+                   "deepThink":True,"webSearch":False,"attachmentNames":names}
         def make(action,values=payload):
             return replace(self.request_parser(values,action),source="finance")
         prepare = make("prepare")
@@ -175,13 +188,13 @@ class Integration:
         watcher = threading.Thread(target=watch,daemon=True)
         try:
             if names:
-                if shutil.disk_usage(self.root).free<sum(map(len,job.blocks))+16*1024**2:
+                if shutil.disk_usage(self.attachment_root).free<sum(map(len,job.blocks))+16*1024**2:
                     return "rejected",None
                 batch = uuid4()
                 marker = self.root/f"attachments-{batch}"
                 fd = os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
                 os.close(fd)
-                directory = self.root.parent/f"llmchat-attachments-{batch}"
+                directory = self.attachment_root/f"llmchat-attachments-{batch}"
                 directory.mkdir(mode=0o700)
                 for index,(name,block) in enumerate(zip(names,job.blocks)):
                     target = directory/str(index)
@@ -220,11 +233,13 @@ class Integration:
             stop.set()
             if watcher.ident is not None:
                 watcher.join(2)
-            worker.perform(prepare,"cancel")
-            if directory and directory.exists():
-                shutil.rmtree(directory)
-            if marker:
-                marker.unlink(missing_ok=True)
+            try:
+                worker.perform(prepare,"cancel")
+            finally:
+                if directory and directory.exists():
+                    shutil.rmtree(directory)
+                if marker:
+                    marker.unlink(missing_ok=True)
 
     def close(self):
         if self.news_server:
