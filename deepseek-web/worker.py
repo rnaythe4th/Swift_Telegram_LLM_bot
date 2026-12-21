@@ -430,7 +430,7 @@ class Worker:
                 from heavy_resources import Deferred
                 need = ("MEM_BROWSER_START_MIB" if self.browser.session is None else
                         "MEM_WARM_VISION_MIB" if request.attachment_names else "MEM_WARM_TEXT_MIB")
-                phase = self.heavy_gate.phase(need, wait=0 if request.source == "finance" else 15)
+                phase = self.heavy_gate.phase(need, wait=3 if request.source == "finance" else 15)
                 try:
                     phase.__enter__()
                 except (Deferred, OSError):
@@ -474,7 +474,14 @@ class Worker:
         rejected_before_send = (not result.get("mayHaveSent")
                                 and result["status"] in {"chatUnavailable", "quota", "busy", "inputTooLong", "moderated"})
         if operation.stop.is_set() or (result["status"] != "completed" and not rejected_before_send):
-            self._close()
+            if (request.source=="finance" and self.idle_seconds is None and self.browser.session is not None
+                    and not self.shutting_down and not self.gate and result["status"]!="loginRequired"):
+                try:
+                    self.browser.verify(threading.Event())
+                except Exception:
+                    self._close()
+            else:
+                self._close()
 
         self._release_heavy(operation)
         with self.lock:

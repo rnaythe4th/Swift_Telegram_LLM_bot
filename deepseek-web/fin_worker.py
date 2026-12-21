@@ -95,13 +95,16 @@ class Integration:
     def observe_news(self,pid):
         # Linux hidepid=2 prevents reading another service's /proc. Bind its
         # heartbeat to the UID and PID authenticated by the kernel on connect.
-        self.news_peer = (pid,time.monotonic())
+        # A heartbeat rewrite can be observed between truncate and write.
+        # Only renew the short lease after a complete, verified sample.
+        if participating("/run/bot-resources/ainews.heartbeat",self.ainews_uid,
+                         self.worker.heavy_gate.path,peer_pid=pid):
+            self.news_peer = (pid,time.monotonic())
 
     def coordinated(self):
         if self.news_socket:
             pid,stamp = self.news_peer
-            return pid is not None and time.monotonic()-stamp<10 and participating(
-                "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path,peer_pid=pid)
+            return pid is not None and time.monotonic()-stamp<8
 
         return self.swift_seen and participating(
             "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path

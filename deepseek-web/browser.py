@@ -834,9 +834,10 @@ class Browser:
         confirmation_deadline = time.monotonic() + SUBMIT_CONFIRM_SECONDS
         generation_deadline = time.monotonic() + self.generation_seconds
         known = prepared.history
+        next_check = time.monotonic() + 15
 
         def result():
-            nonlocal remote_id, accepted, known
+            nonlocal remote_id, accepted, known, next_check
             result_id = self._identity(driver, check_alerts=False)
             if remote_id and result_id != remote_id:
                 raise BrowserFailure("uncertain")
@@ -845,6 +846,10 @@ class Browser:
             deadline = generation_deadline if accepted else min(generation_deadline, confirmation_deadline)
             state = self._read_history(driver, stop, deadline, known)
             text, confirmed, complete = self._match(state, request, prepared) if state else (None, False, False)
+            if request.source=="finance" and time.monotonic() >= next_check:
+                LOG.info("shared response: accepted=%s body=%s stopping=%s complete=%s",
+                         confirmed, bool(text), state and state.get("stopping"), complete)
+                next_check = time.monotonic()+30
             accepted |= confirmed
             if confirmed:
                 known = state["turns"]
