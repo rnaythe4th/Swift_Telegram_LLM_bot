@@ -175,7 +175,7 @@ class Integration:
         names = [f"p{i+1:03}.jpg" for i in range(len(job.blocks))]
         payload = {"version":1,"operationID":str(operation),"accountEpoch":self.epoch,
                    "accountMarker":str(worker.marker),"prompt":job.prompt,
-                   "deepThink":True,"webSearch":False,"attachmentNames":names}
+                   "deepThink":job.deep_think,"webSearch":False,"attachmentNames":names}
         def make(action,values=payload):
             return replace(self.request_parser(values,action),source="finance")
         prepare = make("prepare")

@@ -99,6 +99,8 @@ def validate(value, *, news=False):
     if op=="submit":
         expected |= {"kind","prompt","files"}
         kind,prompt,files = value.get("kind"),value.get("prompt"),value.get("files")
+        if "deepThink" in value and kind=="vision" and type(value["deepThink"]) is bool:
+            expected.add("deepThink")
         if kind not in (("news",) if news else ("vision","text","insights")) or not isinstance(prompt,str) or not prompt.strip() or "\0" in prompt:
             raise ValueError("prompt")
         if len(prompt.encode())>10500 or len(prompt.encode("utf-16-le"))>24000:
@@ -248,6 +250,7 @@ class Turns:
 class Job:
     def __init__(self,header,blocks,now):
         self.id,self.prompt,self.kind = header["id"],header["prompt"],header["kind"]
+        self.deep_think = header.get("deepThink",True)
         self.digest = hashlib.sha256(pack(header)).digest()
         self.blocks = blocks
         self.expires = now+RECEIPT_LEASE
@@ -294,6 +297,7 @@ class Dispatcher:
             elif status=="ready" and not upstream.get("browserWarm"):
                 status = "warming"
             return {"version":1,"status":status,"photos":bool(upstream.get("supportsAttachments")),
+                    **({"visionDeepThink":True} if self.source=="finance" else {}),
                     "browserWarm":bool(upstream.get("browserWarm")),"coordinated":coordinated,
                     "generation":self.generation}
 

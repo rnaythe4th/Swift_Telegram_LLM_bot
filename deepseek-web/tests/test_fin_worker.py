@@ -83,19 +83,21 @@ class FinanceWorkerTests(unittest.TestCase):
                     bridge = Integration(worker,parse_request)
                     original = {"v":1,"id":str(uuid4()),"generation":str(uuid4()),"kind":"vision",
                                 "op":"submit","prompt":"Описание витрины","files":[]}
-                    job = Job(original,(b"synthetic attachment",),time.monotonic())
                     sent = []
-                    state,text = bridge.execute(job,lambda:True,lambda:sent.append(True))
-                    self.assertEqual(state,"completed")
-                    self.assertTrue(text)
-                    self.assertEqual(sent,[True])
+                    for header in (original,dict(original,id=str(uuid4()),deepThink=False)):
+                        job = Job(header,(b"synthetic attachment",),time.monotonic())
+                        state,text = bridge.execute(job,lambda:True,lambda:sent.append(True))
+                        self.assertEqual(state,"completed")
+                        self.assertTrue(text)
+                    self.assertEqual(sent,[True,True])
                     self.assertEqual(list(root.glob("llmchat-attachments-*")),[])
                     self.assertEqual(list(bridge.root.glob("attachments-*")),[])
                 self.assertTrue(worker.health()["browserWarm"])
                 self.assertIs(browser.session,session)
                 self.assertEqual(browser.starts,1)
-                self.assertEqual(browser.send_count,1)
+                self.assertEqual(browser.send_count,2)
                 self.assertTrue(browser.sent_requests[0].deep_think)
+                self.assertFalse(browser.sent_requests[1].deep_think)
                 self.assertFalse(browser.sent_requests[0].web_search)
                 self.assertEqual(browser.sent_requests[0].attachment_names,("p001.jpg",))
             finally:
@@ -110,6 +112,12 @@ class FinanceWorkerTests(unittest.TestCase):
             validate(job)
         with self.assertRaises(ValueError):
             validate(dict(job,kind="text"),news=True)
+        with self.assertRaises(ValueError):
+            validate(dict(job,deepThink=False),news=True)
+        photo = dict(job,kind="vision",files=[{"bytes":1,"sha256":"0"*64}])
+        validate(dict(photo,deepThink=False))
+        with self.assertRaises(ValueError):
+            validate(dict(photo,deepThink=0))
         turns = Turns(lambda: True)
         swift = turns.acquire("swift","1")
         self.assertIsNone(turns.acquire("news","2"))
