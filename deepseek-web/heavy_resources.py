@@ -159,7 +159,7 @@ class Heartbeat:
             self.stop.wait(2)
 
 
-def participating(path,uid,lock_path):
+def participating(path,uid,lock_path,*,peer_pid=None):
     try:
         path = Path(path)
         root = path.parent.lstat()
@@ -173,7 +173,8 @@ def participating(path,uid,lock_path):
             version,pid,start,dev,inode,stamp = os.read(fd,256).decode().split()
             lock = Path(lock_path).lstat()
             return (version=="1" and (int(dev),int(inode))==(lock.st_dev,lock.st_ino) and
-                    0<=time.monotonic()-float(stamp)<8 and proc_start(int(pid))==int(start))
+                    0<=time.monotonic()-float(stamp)<8 and
+                    (int(pid)==peer_pid if peer_pid is not None else proc_start(int(pid))==int(start)))
         finally:
             os.close(fd)
     except (OSError,ValueError,IndexError):

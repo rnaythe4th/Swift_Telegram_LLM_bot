@@ -23,6 +23,9 @@ class Integration:
     def __init__(self, worker, request_parser):
         self.worker,self.request_parser = worker,request_parser
         self.swift_seen = False
+        self.news_server = None
+        self.news_socket = os.getenv("FINBRIDGE_NEWS_SOCKET")
+        self.news_peer = (None,0)
         self.epoch = str(uuid4())
         self.reserved = set()
         self.lock = threading.Lock()
@@ -63,7 +66,20 @@ class Integration:
             try:
                 self.server = Server(os.getenv("FINBRIDGE_SOCKET","/run/llmchat-fin/bridge.sock"),
                                      self.fin_uid,self.dispatcher,gid=self.socket_group)
-            except (OSError, ValueError):
+                if self.news_socket:
+                    if self.ainews_uid in {0,self.fin_uid,os.geteuid()}:
+                        raise ValueError("distinct news uid required")
+                    news = Dispatcher(self.turns,worker.health,self.execute,self.binding,
+                                      self.coordinated,source="news")
+                    try:
+                        self.news_server = Server(self.news_socket,self.ainews_uid,news,
+                            gid=int(os.environ["FINBRIDGE_NEWS_GID"]),news_peer=self.observe_news)
+                    except Exception:
+                        news.stop.set()
+                        raise
+            except (OSError, ValueError, KeyError):
+                if self.server:
+                    self.server.close()
                 self.dispatcher.stop.set()
                 raise
 
@@ -76,7 +92,17 @@ class Integration:
             return None
         return str(self.worker.marker),self.worker.gate_revision
 
+    def observe_news(self,pid):
+        # Linux hidepid=2 prevents reading another service's /proc. Bind its
+        # heartbeat to the UID and PID authenticated by the kernel on connect.
+        self.news_peer = (pid,time.monotonic())
+
     def coordinated(self):
+        if self.news_socket:
+            pid,stamp = self.news_peer
+            return pid is not None and time.monotonic()-stamp<10 and participating(
+                "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path,peer_pid=pid)
+
         return self.swift_seen and participating(
             "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path
         )
@@ -109,7 +135,7 @@ class Integration:
             return True
         if not self.swift_seen and not self.enabled:
             return True
-        if not self.swift_seen and not self.dispatcher.jobs:
+        if not self.news_socket and not self.swift_seen and not self.dispatcher.jobs:
             return True  # Legacy Swift works until handshake. Finance stays unavailable.
         return self.turns.owns("swift",str(request.id),token)
 
@@ -133,7 +159,7 @@ class Integration:
         names = [f"p{i+1:03}.jpg" for i in range(len(job.blocks))]
         payload = {"version":1,"operationID":str(operation),"accountEpoch":self.epoch,
                    "accountMarker":str(worker.marker),"prompt":job.prompt,
-                   "deepThink":False,"webSearch":False,"attachmentNames":names}
+                   "deepThink":job.kind=="news","webSearch":False,"attachmentNames":names}
         def make(action,values=payload):
             return replace(self.request_parser(values,action),source="finance")
         prepare = make("prepare")
@@ -198,5 +224,7 @@ class Integration:
                 marker.unlink(missing_ok=True)
 
     def close(self):
+        if self.news_server:
+            self.news_server.close()
         if self.server:
             self.server.close()

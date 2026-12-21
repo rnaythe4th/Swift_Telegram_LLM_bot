@@ -85,7 +85,7 @@ def is_v4(value):
     return isinstance(value,str) and UUID(value).version==4 and str(UUID(value))==value
 
 
-def validate(value):
+def validate(value, *, news=False):
     op = value.get("op")
     if type(value.get("v")) is not int or value["v"]!=1 or not isinstance(op,str) or op not in {
         "health","submit","status","cancel","ack"
@@ -99,7 +99,7 @@ def validate(value):
     if op=="submit":
         expected |= {"kind","prompt","files"}
         kind,prompt,files = value.get("kind"),value.get("prompt"),value.get("files")
-        if kind not in ("vision","text","insights") or not isinstance(prompt,str) or not prompt.strip() or "\0" in prompt:
+        if kind not in (("news",) if news else ("vision","text","insights")) or not isinstance(prompt,str) or not prompt.strip() or "\0" in prompt:
             raise ValueError("prompt")
         if len(prompt.encode())>10500 or len(prompt.encode("utf-16-le"))>24000:
             raise ValueError("prompt size")
@@ -211,7 +211,7 @@ class Turns:
                 return ticket
             if self.active or not self.ready():
                 return None
-            finance = next((t for t in self.tickets.values() if t.source=="finance"),None)
+            finance = next((t for t in self.tickets.values() if t.source!="swift"),None)
             swift = next((t for t in self.tickets.values() if t.source=="swift"),None)
             chosen = finance if finance and (not swift or self.swift_count>=2) else swift
             if chosen is not ticket:
@@ -264,7 +264,8 @@ class Job:
 
 
 class Dispatcher:
-    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic):
+    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic,source="finance"):
+        self.source = source
         self.turns,self.health_fn,self.execute = turns,health,execute
         self.binding,self.coordinated,self.clock = binding,coordinated,clock
         self.lock = threading.Condition()
@@ -340,7 +341,7 @@ class Dispatcher:
                 for identifier,job in list(self.jobs.items()):
                     if job.state=="queued" and (job.expires<=now or job.stop.is_set()):
                         job.state,job.blocks,job.expires = "cancelled",(),now+600
-                        self.turns.release("finance",identifier)
+                        self.turns.release(self.source,identifier)
                     elif job.state=="queued":
                         pending.append(job)
                     elif job.state!="running" and job.expires<now:
@@ -349,13 +350,13 @@ class Dispatcher:
                     self.lock.wait(.25)
                     continue
                 job = pending[0]
-            ticket = self.turns.acquire("finance",job.id)
+            ticket = self.turns.acquire(self.source,job.id)
             if ticket is None:
                 self.stop.wait(.2)
                 continue
             with self.lock:
                 if job.stop.is_set() or job.expires<=self.clock():
-                    self.turns.release("finance",job.id,ticket.token)
+                    self.turns.release(self.source,job.id,ticket.token)
                     continue
                 job.state = "running"
             def still_allowed():
@@ -371,7 +372,7 @@ class Dispatcher:
             except Exception:
                 status,text = ("uncertain" if job.sent else "unavailable"),None
             finally:
-                self.turns.release("finance",job.id,ticket.token)
+                self.turns.release(self.source,job.id,ticket.token)
             with self.lock:
                 if status=="busy" and not job.sent and still_allowed() and job.expires>self.clock():
                     job.state = "queued"
@@ -381,7 +382,8 @@ class Dispatcher:
 
 
 class Server:
-    def __init__(self,path,allowed_uid,dispatcher,*,verify=None,gid=None):
+    def __init__(self,path,allowed_uid,dispatcher,*,verify=None,gid=None,news_peer=None):
+        self.news_peer = news_peer
         self.path,self.allowed_uid,self.dispatcher = Path(path),allowed_uid,dispatcher
         self.verify,self.gid = verify,gid
         if verify is None:
@@ -420,7 +422,10 @@ class Server:
                 if (self.verify or peer_uid)(conn)!=self.allowed_uid:
                     return
                 header = read_frame(conn)
-                validate(header)
+                validate(header,news=self.news_peer is not None)
+                if self.news_peer and header["op"]=="health":
+                    pid,_,_ = struct.unpack("3i",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                    self.news_peer(pid)
                 blocks = []
                 if header["op"]=="submit":
                     has_slot = self.submitters.acquire(False)

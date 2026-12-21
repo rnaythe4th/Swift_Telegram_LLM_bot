@@ -89,3 +89,22 @@ class FinanceWorkerTests(unittest.TestCase):
                 self.assertEqual(browser.send_count,1)
             finally:
                 worker.shutdown()
+
+    def test_isolated_news_requests_and_competing_turns(self):
+        from fin_bridge import Turns, validate
+        job = dict(v=1,op="submit",id=str(uuid4()),generation=str(uuid4()),
+                   kind="news",prompt="digest",files=[])
+        validate(job,news=True)
+        with self.assertRaises(ValueError):
+            validate(job)
+        with self.assertRaises(ValueError):
+            validate(dict(job,kind="text"),news=True)
+        turns = Turns(lambda: True)
+        swift = turns.acquire("swift","1")
+        self.assertIsNone(turns.acquire("news","2"))
+        self.assertIsNone(turns.acquire("finance","3"))
+        turns.release("swift","1",swift.token)
+        news = turns.acquire("news","2")
+        self.assertIsNone(turns.acquire("finance","3"))
+        turns.release("news","2",news.token)
+        self.assertTrue(turns.acquire("finance","3"))
