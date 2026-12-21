@@ -1,0 +1,34 @@
+name: Build phone integration for Linux arm64
+on:
+  push:
+    branches: [build/finbot-coordination-arm64]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e0297602cd8d8ad63e7fa1ebbd4ef39d0ef921a6
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the Android staging tree
+        run: |
+          set -eu
+          sh deploy/android/build.sh "$RUNNER_TEMP/llmchat-stage"
+          mkdir -p "$RUNNER_TEMP/llmchat-stage/deploy/android"
+          cp deploy/android/runtime.py "$RUNNER_TEMP/llmchat-stage/deploy/android/"
+          git rev-parse HEAD > "$RUNNER_TEMP/llmchat-stage/revision.txt"
+          file "$RUNNER_TEMP/llmchat-stage/bin/LLM_chat_bot" | grep -q 'ARM aarch64'
+          tar -czf "$RUNNER_TEMP/llmchat-arm64.tar.gz" -C "$RUNNER_TEMP/llmchat-stage" .
+          cd "$RUNNER_TEMP"
+          sha256sum llmchat-arm64.tar.gz > llmchat-arm64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llmchat-arm64-e0297602cd8d8ad63e7fa1ebbd4ef39d0ef921a6
+          retention-days: 3
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/llmchat-arm64.tar.gz
+            ${{ runner.temp }}/llmchat-arm64.sha256
