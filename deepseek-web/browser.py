@@ -417,6 +417,10 @@ class Browser:
 
         if self.session:
             return self.session[0]
+        gate = getattr(self, "heavy_gate", None)
+        need = os.getenv("MEM_BROWSER_START_MIB", "")
+        if gate and (not need.isdecimal() or not gate.memory.admit("MEM_BROWSER_START_MIB", int(need))):
+            raise BrowserFailure("busy")
         guard = locked_profile(self.profile)
         guard.__enter__()
         self.profile_lock = guard

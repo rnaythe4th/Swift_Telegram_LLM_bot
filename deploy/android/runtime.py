@@ -84,7 +84,7 @@ def process_environment(values):
 
 def worker_environment(env):
     return {key: value for key, value in env.items()
-            if key in COMMON_ENV or key.startswith(("DEEPSEEK_WEB_", "LC_"))}
+            if key in COMMON_ENV or key == "HEAVY_LOCK" or key.startswith(("DEEPSEEK_WEB_", "FINBRIDGE_", "MEM_", "LC_"))}
 
 
 def child_processes():

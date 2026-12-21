@@ -44,6 +44,7 @@ class Request:
     web_search: bool | None = None
     attachment_names: tuple[str, ...] = ()
     attachment_batch_id: UUID | None = None
+    source: str = "swift"
 
     @property
     def binding(self):
@@ -70,6 +71,7 @@ class Operation:
     accepted: bool = False
     partial_text: str | None = None
     partial_formatted_text: str | None = None
+    heavy: object = None
 
 
 def check_version(payload):
@@ -147,8 +149,10 @@ def sync_directory(path):
 
 
 class Worker:
-    def __init__(self, browser, *, prepared_ttl=PREPARED_TTL, idle_seconds=60):
+    def __init__(self, browser, *, prepared_ttl=PREPARED_TTL, idle_seconds=60, heavy_gate=None):
         self.browser = browser
+        self.heavy_gate = heavy_gate
+        self.integration = None
         self.gate_path = Path(browser.profile) / ".maintenance"
         self.marker_path = Path(browser.profile) / ".account-marker"
         self.marker = UUID(self.marker_path.read_text().strip()) if self.marker_path.exists() else None
@@ -246,6 +250,20 @@ class Worker:
                     self.lock.notify_all()
 
     def _warm(self, stop):
+        if self.heavy_gate:
+            from heavy_resources import Deferred
+            try:
+                with self.heavy_gate.phase("MEM_BROWSER_START_MIB"):
+                    self._warm_unlocked(stop)
+            except (OSError, Deferred):
+                with self.lock:
+                    self.warm_stop = None
+                    self.warm_retry_at = time.monotonic() + WARM_RETRY_SECONDS
+                    self.lock.notify_all()
+        else:
+            self._warm_unlocked(stop)
+
+    def _warm_unlocked(self, stop):
         started = time.monotonic()
         failure = None
         try:
@@ -276,10 +294,17 @@ class Worker:
             except OSError:
                 LOG.error("could not persist browser authentication pause")
 
+    @staticmethod
+    def _release_heavy(operation):
+        if operation.heavy is not None:
+            phase, operation.heavy = operation.heavy, None
+            phase.__exit__(None, None, None)
+
     def _release_prepared(self, status):
         operation = self.active
         operation.stop.set()
         self._store(operation.request, reply(operation.request, status))
+        self._release_heavy(operation)
         self.active = None
         self.last_activity = time.monotonic()
         self.lock.notify_all()
@@ -303,6 +328,10 @@ class Worker:
         with self.lock:
             if request.account_marker != self.marker:
                 return reply(request, "notAccepted")
+            if request.source == "finance" and action == "prepare" and (
+                self.idle_seconds is not None or self.browser.session is None or self.warm_stop is not None
+            ):
+                return reply(request, "busy")
             if self.warm_stop is not None and action in {"prepare", "reconcile"}:
                 ready = self.lock.wait_for(
                     lambda: self.warm_stop is None or self.gate or self.shutting_down, timeout=WARM_WAIT_SECONDS,
@@ -397,6 +426,16 @@ class Worker:
             self._progress(operation, remote_id, accepted, partial_text, formatted_text)
 
         try:
+            if self.heavy_gate and operation.heavy is None:
+                from heavy_resources import Deferred
+                need = ("MEM_BROWSER_START_MIB" if self.browser.session is None else
+                        "MEM_WARM_VISION_MIB" if request.attachment_names else "MEM_WARM_TEXT_MIB")
+                phase = self.heavy_gate.phase(need, wait=0 if request.source == "finance" else 15)
+                try:
+                    phase.__enter__()
+                except (Deferred, OSError):
+                    raise BrowserFailure("busy") from None
+                operation.heavy = phase
             if operation.phase == "preparing":
                 prepared = self.browser.prepare(request, operation.stop)
                 with self.lock:
@@ -415,6 +454,10 @@ class Worker:
                 answer = self.browser.send(request, operation.prepared, operation.stop, update)
             else:
                 answer = self.browser.reconcile(replace(request, remote_id=operation.candidate_id), operation.stop, update)
+            if request.source == "finance":
+                # Preserve the driver and validate a blank conversation before
+                # making the Worker available to either client again.
+                self.browser.verify(threading.Event())
             result = reply(request, "completed", True, remoteChatID=answer.remote_id,
                            remoteTail=answer.tail, text=answer.text, formattedText=answer.formatted_text, mayHaveSent=True)
         except BrowserFailure as error:
@@ -433,6 +476,7 @@ class Worker:
         if operation.stop.is_set() or (result["status"] != "completed" and not rejected_before_send):
             self._close()
 
+        self._release_heavy(operation)
         with self.lock:
             if result["status"] == "loginRequired":
                 self._pause_for_login()
@@ -490,7 +534,15 @@ class Worker:
         try:
             if not verify:
                 raise BrowserFailure("maintenance")
-            self.browser.verify(threading.Event())
+            if self.heavy_gate:
+                from heavy_resources import Deferred
+                try:
+                    with self.heavy_gate.phase("MEM_BROWSER_START_MIB"):
+                        self.browser.verify(threading.Event())
+                except (OSError, Deferred):
+                    raise BrowserFailure("busy") from None
+            else:
+                self.browser.verify(threading.Event())
             with self.lock:
                 if self.shutting_down or self.gate_revision != revision:
                     raise BrowserFailure("maintenance")
@@ -607,7 +659,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         if self.path == "/v1/health":
-            self._respond(200, self.server.worker.health())
+            payload = self.server.worker.health()
+            if self.server.worker.integration:
+                payload["turnVersion"] = 1
+            self._respond(200, payload)
         else:
             self._respond(404, {"version": 1, "error": "not_found"})
 
@@ -630,7 +685,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         worker = self.server.worker
         try:
-            if self.path == "/v1/maintenance/start":
+            if self.path.startswith("/internal/turn/") and worker.integration:
+                result = worker.integration.route(self.path.removeprefix("/internal/turn/"), self._read_json())
+            elif self.path == "/v1/maintenance/start":
                 payload = self._read_json()
                 check_version(payload)
                 if set(payload) != {"version"}:
@@ -650,7 +707,11 @@ class Handler(BaseHTTPRequestHandler):
                 if action not in {"prepare", "send", "status", "reconcile", "cancel"} or self.path != f"/v1/{action}":
                     self._respond(404, {"version": 1, "error": "not_found"})
                     return
-                result = worker.perform(parse_request(self._read_json(), action), action)
+                request = parse_request(self._read_json(), action)
+                if worker.integration and not worker.integration.allows(request, action, self.headers.get("X-DeepSeek-Turn")):
+                    result = reply(request, "notAccepted")
+                else:
+                    result = worker.perform(request, action)
             self._respond(200, result)
         except (ValueError, KeyError, AttributeError, TypeError, TimeoutError, RecursionError):
             self._respond(400, {"version": 1, "error": "invalid_request"})
@@ -663,6 +724,15 @@ def integer_env(name, default, lower, upper):
     if not lower <= value <= upper:
         raise ValueError(f"invalid {name}")
     return value
+
+
+def configure_finance(worker):
+    if os.getenv("FINBRIDGE_TURNS") == "true" or os.getenv("FINBRIDGE_ENABLED") == "true":
+        from fin_worker import Integration
+        try:
+            worker.integration = Integration(worker, parse_request)
+        except (OSError, ValueError, KeyError) as error:
+            LOG.warning("finance bridge unavailable at startup (%s)", type(error).__name__)
 
 
 def main():
@@ -697,7 +767,13 @@ def main():
     idle_seconds = (None if os.getenv("DEEPSEEK_WEB_IDLE_SECONDS") == "never" and backend == "browser"
                     else integer_env("DEEPSEEK_WEB_IDLE_SECONDS", 60, 0, 3600)
                     if os.getenv("DEEPSEEK_WEB_IDLE_SECONDS") != "never" else 60)
-    worker = Worker(browser, idle_seconds=idle_seconds)
+    heavy_gate = None
+    if os.getenv("HEAVY_LOCK") and backend == "browser":
+        from heavy_resources import Gate, Memory
+        heavy_gate = Gate(os.environ["HEAVY_LOCK"], Memory())
+        browser.heavy_gate = heavy_gate
+    worker = Worker(browser, idle_seconds=idle_seconds, heavy_gate=heavy_gate)
+    configure_finance(worker)
     server = Server(port, os.environ["DEEPSEEK_WEB_WORKER_TOKEN"], worker)
 
     def terminate(signum, frame):
@@ -709,7 +785,11 @@ def main():
         server.serve_forever(0.2)
     finally:
         server.server_close()
+        if worker.integration:
+            worker.integration.close()
         worker.shutdown()
+        if heavy_gate:
+            heavy_gate.memory.stop.set()
 
 
 if __name__ == "__main__":

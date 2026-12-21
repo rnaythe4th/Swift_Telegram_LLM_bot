@@ -1,0 +1,91 @@
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from fin_bridge import Job
+from fin_worker import Integration
+from heavy_resources import Deferred, Gate
+from test_worker import FakeBrowser
+from worker import Request, Worker, configure_finance, parse_request
+
+
+class ReusableBrowser(FakeBrowser):
+    def __init__(self, path):
+        super().__init__(path)
+        self.starts = 0
+
+    def verify(self, stop):
+        if self.session is None:
+            super().verify(stop)
+            self.starts += 1
+
+
+def until(ready):
+    stop = time.monotonic()+3
+    while not ready():
+        if time.monotonic()>stop:
+            raise AssertionError("timed out")
+        time.sleep(.025)
+
+
+class FinanceWorkerTests(unittest.TestCase):
+    def test_bad_bridge_configuration_does_not_close_warm_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            browser = ReusableBrowser(root)
+            worker = Worker(browser, idle_seconds=None)
+            try:
+                until(lambda: worker.health().get("browserWarm"))
+                session = browser.session
+                with patch.dict(os.environ, {"TMPDIR": tmp, "FINBRIDGE_ENABLED": "true"}):
+                    configure_finance(worker)
+                self.assertIsNone(worker.integration)
+                self.assertTrue(worker.health()["browserWarm"])
+                self.assertIs(browser.session, session)
+            finally:
+                worker.shutdown()
+
+    def test_idle_lease_backup_and_empty_chat_use_one_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root/"heavy.lock"
+            lock.touch()
+            browser = ReusableBrowser(root)
+            browser.release.set()
+            gate = Gate(lock,test=True)
+            worker = Worker(browser,idle_seconds=None,prepared_ttl=.2,heavy_gate=gate)
+            try:
+                until(lambda:worker.health().get("browserWarm"))
+                session = browser.session
+                request = Request(uuid4(),uuid4(),None,None,None,"sample",web_search=False)
+                self.assertEqual(worker.perform(request,"prepare")["status"],"prepared")
+                with self.assertRaises(Deferred):
+                    with gate.phase("backup"):
+                        self.fail("prepared operation holds heavy work admission")
+                until(lambda:worker.health().get("browserWarm"))
+                worker.last_activity -= 7200
+                with gate.phase("backup"):
+                    self.assertIs(browser.session,session)
+                    time.sleep(.15)
+                worker.marker = uuid4()
+                with patch.dict(os.environ,{"TMPDIR":tmp,"FINBRIDGE_ENABLED":"false"}):
+                    bridge = Integration(worker,parse_request)
+                    original = {"v":1,"id":str(uuid4()),"generation":str(uuid4()),"kind":"text",
+                                "op":"submit","prompt":"Описание витрины","files":[]}
+                    job = Job(original,(),time.monotonic())
+                    sent = []
+                    state,text = bridge.execute(job,lambda:True,lambda:sent.append(True))
+                    self.assertEqual(state,"completed")
+                    self.assertTrue(text)
+                    self.assertEqual(sent,[True])
+                self.assertTrue(worker.health()["browserWarm"])
+                self.assertIs(browser.session,session)
+                self.assertEqual(browser.starts,1)
+                self.assertEqual(browser.send_count,1)
+            finally:
+                worker.shutdown()

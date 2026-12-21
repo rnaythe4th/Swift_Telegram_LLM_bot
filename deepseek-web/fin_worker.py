@@ -1,0 +1,202 @@
+"""Adapter imported by llmchat's existing worker. No driver is constructed here."""
+import json
+import os
+import shutil
+import stat
+import threading
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from fin_bridge import Dispatcher, Server, Turns
+from heavy_resources import participating
+
+
+def private(path, directory=False):
+    mode = path.lstat()
+    correct = stat.S_ISDIR(mode.st_mode) if directory else stat.S_ISREG(mode.st_mode) and mode.st_nlink==1
+    if not correct or mode.st_uid!=os.geteuid() or mode.st_mode&0o077:
+        raise PermissionError("finance integration storage")
+
+
+class Integration:
+    def __init__(self, worker, request_parser):
+        self.worker,self.request_parser = worker,request_parser
+        self.swift_seen = False
+        self.epoch = str(uuid4())
+        self.reserved = set()
+        self.lock = threading.Lock()
+        self.turns = Turns(self.idle)
+        parent = Path(os.environ["TMPDIR"])
+        private(parent,True)
+        self.root = parent/"finbridge"
+        self.root.mkdir(mode=0o700,exist_ok=True)
+        private(self.root,True)
+        for marker in self.root.glob("attachments-*"):
+            try:
+                batch = UUID(marker.name.removeprefix("attachments-"))
+                private(marker)
+                directory = parent/f"llmchat-attachments-{batch}"
+                if directory.exists():
+                    private(directory,True)
+                    shutil.rmtree(directory)
+                marker.unlink()
+            except (OSError,ValueError):
+                continue
+        self.enabled = os.getenv("FINBRIDGE_ENABLED")=="true"
+        self.dispatcher = self.server = None
+        if self.enabled:
+            if worker.idle_seconds is not None or not worker.heavy_gate or getattr(worker.browser,"is_api",False):
+                raise ValueError("finance requires shared browser with no idle timer")
+            protected = Path(os.environ["FINBRIDGE_PRIVATE_MOUNT"]).resolve()
+            if not protected.is_mount() or parent!=parent.resolve() or not parent.is_relative_to(protected):
+                raise PermissionError("finance attachment mount")
+            self.fin_uid = int(os.environ["FINBRIDGE_UID"])
+            self.ainews_uid = int(os.environ["FINBRIDGE_AINEWS_UID"])
+            self.socket_group = int(os.environ["FINBRIDGE_GID"])
+            if self.fin_uid in {0,os.geteuid()}:
+                raise ValueError("separate restricted finance uid required")
+            permit = Path(os.environ["FINBRIDGE_PERMIT_FILE"])
+            private(permit)
+            self.permit = UUID(permit.read_text().strip())
+            self.dispatcher = Dispatcher(self.turns,worker.health,self.execute,self.binding,self.coordinated)
+            try:
+                self.server = Server(os.getenv("FINBRIDGE_SOCKET","/run/llmchat-fin/bridge.sock"),
+                                     self.fin_uid,self.dispatcher,gid=self.socket_group)
+            except (OSError, ValueError):
+                self.dispatcher.stop.set()
+                raise
+
+    def idle(self):
+        health = self.worker.health()
+        return health["status"]=="ready" and (self.worker.idle_seconds is not None or health.get("browserWarm"))
+
+    def binding(self):
+        if not self.enabled or self.worker.marker!=self.permit:
+            return None
+        return str(self.worker.marker),self.worker.gate_revision
+
+    def coordinated(self):
+        return self.swift_seen and participating(
+            "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path
+        )
+
+    def route(self,action,payload):
+        if action=="hello":
+            if payload!={"version":1}:
+                raise ValueError
+            self.swift_seen = True
+            return {"version":1,"status":"ready"}
+        if type(payload.get("version")) is not int or payload["version"]!=1:
+            raise ValueError
+        identifier = str(UUID(payload["operationID"]))
+        if action=="acquire":
+            if set(payload)!={"version","operationID"}:
+                raise ValueError
+            ticket = self.turns.acquire("swift",identifier)
+            return {"version":1,"status":"granted" if ticket else "waiting","token":ticket.token if ticket else None}
+        if action in {"renew","release"} and set(payload)=={"version","operationID","token"} and isinstance(payload["token"],str):
+            method = self.turns.renew if action=="renew" else self.turns.release
+            ok = method("swift",identifier,payload["token"])
+            return {"version":1,"status":"granted" if ok else "expired"}
+        raise ValueError
+
+    def allows(self,request,action,token):
+        with self.lock:
+            if request.id in self.reserved:
+                return False
+        if action in {"status","cancel"}:
+            return True
+        if not self.swift_seen and not self.enabled:
+            return True
+        if not self.swift_seen and not self.dispatcher.jobs:
+            return True  # Legacy Swift works until handshake. Finance stays unavailable.
+        return self.turns.owns("swift",str(request.id),token)
+
+    def execute(self,job,allowed,mark_sent):
+        from dataclasses import replace
+        worker = self.worker
+        if not self.idle() or not allowed():
+            return "busy",None
+        operation = uuid4()
+        with self.lock:
+            self.reserved.add(operation)
+            if len(self.reserved)>2048:
+                # The Worker cache keeps only a bounded recent window. Never
+                # evict a current operation or a still-cached finance ID.
+                with worker.lock:
+                    keep = set(worker.results)
+                self.reserved.intersection_update(keep|{operation})
+        directory = marker = None
+        stop = threading.Event()
+        cancelled = threading.Event()
+        names = [f"p{i+1:03}.jpg" for i in range(len(job.blocks))]
+        payload = {"version":1,"operationID":str(operation),"accountEpoch":self.epoch,
+                   "accountMarker":str(worker.marker),"prompt":job.prompt,
+                   "deepThink":False,"webSearch":False,"attachmentNames":names}
+        def make(action,values=payload):
+            return replace(self.request_parser(values,action),source="finance")
+        prepare = make("prepare")
+        def watch():
+            while not stop.wait(.2):
+                if not allowed():
+                    cancelled.set()
+                    worker.perform(prepare,"cancel")
+                    return
+        watcher = threading.Thread(target=watch,daemon=True)
+        try:
+            if names:
+                if shutil.disk_usage(self.root).free<sum(map(len,job.blocks))+16*1024**2:
+                    return "rejected",None
+                batch = uuid4()
+                marker = self.root/f"attachments-{batch}"
+                fd = os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                os.close(fd)
+                directory = self.root.parent/f"llmchat-attachments-{batch}"
+                directory.mkdir(mode=0o700)
+                for index,(name,block) in enumerate(zip(names,job.blocks)):
+                    target = directory/str(index)
+                    target.mkdir(mode=0o700)
+                    fd = os.open(target/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                    with os.fdopen(fd,"wb") as stream:
+                        stream.write(block)
+            watcher.start()
+            ready = worker.perform(prepare,"prepare")
+            if ready["status"]!="prepared":
+                mapped = {"busy":"busy","inputTooLong":"inputTooLong","loginRequired":"loginRequired",
+                          "attachmentsUnavailable":"attachmentsUnavailable","cancelled":"cancelled"}
+                return mapped.get(ready["status"],"unavailable"),None
+            if cancelled.is_set() or not allowed():
+                worker.perform(prepare,"cancel")
+                return "cancelled",None
+            sent = self.root/"potential-send.jsonl"
+            journal = os.open(sent,os.O_APPEND|os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+            with os.fdopen(journal,"a") as stream:
+                private(sent)
+                stream.write(json.dumps({"id":job.id,"operation":str(operation),"epoch":self.epoch,
+                                         "digest":job.digest.hex(),"time":int(time.time())})+"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            mark_sent()
+            request = make("send",dict(payload,attachmentBatchID=str(batch))) if names else make("send")
+            response = worker.perform(request,"send")
+            if not allowed() or cancelled.is_set():
+                return "cancelled",None
+            if response["status"]=="completed" and response["accepted"] and response["operationID"]==str(operation):
+                return "completed",response.get("text")
+            if response["status"] in {"quota","loginRequired","attachmentsUnavailable","inputTooLong"}:
+                return response["status"],None
+            return "uncertain",None
+        finally:
+            stop.set()
+            if watcher.ident is not None:
+                watcher.join(2)
+            worker.perform(prepare,"cancel")
+            if directory and directory.exists():
+                shutil.rmtree(directory)
+            if marker:
+                marker.unlink(missing_ok=True)
+
+    def close(self):
+        if self.server:
+            self.server.close()

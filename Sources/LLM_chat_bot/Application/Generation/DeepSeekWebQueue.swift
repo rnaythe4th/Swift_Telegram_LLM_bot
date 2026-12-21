@@ -170,7 +170,9 @@ actor DeepSeekWebQueue {
                 continue
             }
             do {
-                try await process(key, operation, persistence: persistence)
+                try await processWithTurn(key, operation, persistence: persistence)
+            } catch DeepSeekWebProtocolError.turnTimeout where operation.stage == .queued {
+                try? await fail("⏳ Время ожидания общего браузера истекло.", key, operation, persistence: persistence)
             } catch DeepSeekWebPersistenceError.superseded {
                 continue
             } catch {
@@ -179,6 +181,41 @@ actor DeepSeekWebQueue {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    private func processWithTurn(
+        _ key: ChatKey, _ operation: DeepSeekWebOperation, persistence: PersistenceCoordinator
+    ) async throws {
+        let remaining = operation.stage == .queued
+            ? max(0, queueLifetime - Date().timeIntervalSince(operation.createdAt)) : 180
+        if remaining <= 0 {
+            try await fail("⏳ Время ожидания общего браузера истекло.", key, operation, persistence: persistence)
+            return
+        }
+        guard let turn = try await gateway.acquireTurn(operation.id, maximumWait: .seconds(remaining)) else {
+            try await process(key, operation, persistence: persistence)
+            return
+        }
+        let gateway = self.gateway
+        let renew = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                await gateway.renewTurn(turn)
+            }
+        }
+        do {
+            try await DeepSeekWebTurnContext.$current.withValue(turn) {
+                try await process(key, operation, persistence: persistence)
+            }
+        } catch {
+            renew.cancel()
+            await renew.value
+            await Task.detached { await gateway.releaseTurn(turn) }.value
+            throw error
+        }
+        renew.cancel()
+        await renew.value
+        await Task.detached { await gateway.releaseTurn(turn) }.value
     }
 
     private func syncAccount(
@@ -622,6 +659,9 @@ actor DeepSeekWebQueue {
         _ operation: DeepSeekWebOperation, key: ChatKey, persistence: PersistenceCoordinator
     ) async throws {
         guard let response = operation.response, canRun, await isCurrent(key, operation) else { return }
+        if let turn = DeepSeekWebTurnContext.current {
+            await gateway.releaseTurn(turn)
+        }
         if operation.deliveryInFlight == true {
             try await fail("Не удалось подтвердить доставку ответа DeepSeek Web.", key, operation,
                            persistence: persistence, uncertainDelivery: true)
