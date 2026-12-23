@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 from http.client import HTTPConnection, HTTPException
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -157,11 +158,37 @@ def display_available(env):
         return False
 
 
-def vnc_available(port):
+def vnc_bind_address():
+    configured = os.environ.get("DEEPSEEK_WEB_VNC_BIND", "").strip()
+    if configured and configured != "auto":
+        address = ipaddress.ip_address(configured)
+        if address.version != 4 or address.is_unspecified:
+            raise ValueError("DEEPSEEK_WEB_VNC_BIND must be an IPv4 address")
+        return str(address)
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as connection:
+        result = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3, check=False)
+        candidates = []
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 4 or fields[2] != "inet":
+                continue
+            address = ipaddress.ip_address(fields[3].split("/")[0])
+            if address.is_loopback or address.is_unspecified or address.is_link_local:
+                continue
+            name = fields[1].split("@")[0]
+            candidates.append((0 if name.startswith(("tun", "zt")) else 1, name, str(address)))
+        if candidates:
+            return sorted(candidates)[0][2]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return "127.0.0.1"
+
+
+def vnc_available(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.5) as connection:
             return connection.recv(12).startswith(b"RFB ")
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -187,14 +214,16 @@ def open_window(profile, listener, seconds, display, port):
             xvfb = spawn(["Xvfb", display, "-screen", "0", "1280x800x24",
                           "-nolisten", "tcp", "-auth", str(xauthority)], env, log)
             wait_for_gui(lambda: display_available(env), xvfb, "Temporary X display failed to start")
-            vnc = spawn(["x11vnc", "-display", display, "-localhost", "-noipv6",
+            bind = vnc_bind_address()
+            listen = ["-localhost"] if bind == "127.0.0.1" else ["-listen", bind]
+            vnc = spawn(["x11vnc", "-display", display, *listen, "-noipv6",
                          "-rfbport", str(port), "-rfbauth", str(password_file),
                          "-noshm", "-shared", "-forever"], env, log)
-            wait_for_gui(lambda: vnc_available(port), vnc, "Loopback VNC failed to start")
+            wait_for_gui(lambda: vnc_available(bind, port), vnc, "VNC failed to start")
             firefox = spawn([os.environ.get("DEEPSEEK_WEB_FIREFOX_BINARY", "/usr/bin/firefox-esr"),
                              "--no-remote", "--profile", str(profile),
                              "https://chat.deepseek.com/"], env, log)
-            print(f"VNC on 127.0.0.1:{port}. One-time password: {password}", flush=True)
+            print(f"VNC on {bind}:{port}. One-time password: {password}", flush=True)
             print(f"Window expires in {seconds} seconds. Close it with the finish command.", flush=True)
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline and all(p.poll() is None for p in (firefox, xvfb, vnc)):

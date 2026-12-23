@@ -49,6 +49,7 @@ class Integration:
                 continue
         self.enabled = os.getenv("FINBRIDGE_ENABLED")=="true"
         self.dispatcher = self.server = None
+        self.login = None
         self.attachment_root = parent
         if self.enabled:
             # Firefox needs a real path for upload, but receipt bytes must not reach persistent storage.
@@ -75,7 +76,10 @@ class Integration:
             permit = Path(os.environ["FINBRIDGE_PERMIT_FILE"])
             private(permit)
             self.permit = UUID(permit.read_text().strip())
-            self.dispatcher = Dispatcher(self.turns,worker.health,self.execute,self.binding,self.coordinated)
+            from fin_login import Maintenance
+            self.login = Maintenance()
+            self.dispatcher = Dispatcher(self.turns,worker.health,self.execute,self.binding,self.coordinated,
+                                         login=self.login)
             try:
                 self.server = Server(os.getenv("FINBRIDGE_SOCKET","/run/llmchat-fin/bridge.sock"),
                                      self.fin_uid,self.dispatcher,gid=self.socket_group)
@@ -242,6 +246,8 @@ class Integration:
                     marker.unlink(missing_ok=True)
 
     def close(self):
+        if self.login:
+            self.login.close()
         if self.news_server:
             self.news_server.close()
         if self.server:

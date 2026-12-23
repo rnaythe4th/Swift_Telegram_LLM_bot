@@ -85,14 +85,23 @@ def is_v4(value):
     return isinstance(value,str) and UUID(value).version==4 and str(UUID(value))==value
 
 
+LOGIN_OPS = {"login_start","login_finish","login_status"}
+
+
 def validate(value, *, news=False):
     op = value.get("op")
     if type(value.get("v")) is not int or value["v"]!=1 or not isinstance(op,str) or op not in {
-        "health","submit","status","cancel","ack"
+        "health","submit","status","cancel","ack","login_start","login_finish","login_status"
     }:
         raise ValueError("operation")
+    if op in LOGIN_OPS and news:
+        raise ValueError("operation")
     expected = {"v","op"}
-    if op!="health":
+    if op=="login_start":
+        expected.add("seconds")
+        if type(value.get("seconds")) is not int or not 60<=value["seconds"]<=900:
+            raise ValueError("seconds")
+    elif op not in {"health","login_finish","login_status"}:
         expected |= {"id","generation"}
         if not is_v4(value.get("id")) or not is_v4(value.get("generation")):
             raise ValueError("operation id")
@@ -143,7 +152,7 @@ class Client:
     def __init__(self,path,uid,*,verify=None):
         self.path,self.uid,self.verify = Path(path),uid,verify
 
-    def request(self,op,files=(),**fields):
+    def request(self,op,files=(),timeout=30,**fields):
         header = dict(v=1,op=op,**fields)
         if op=="submit":
             header["files"] = [{"bytes":len(block),"sha256":hashlib.sha256(block).hexdigest()} for block in files]
@@ -154,7 +163,7 @@ class Client:
             if not stat.S_ISSOCK(mode.st_mode) or mode.st_uid!=self.uid or stat.S_IMODE(mode.st_mode)!=0o660:
                 raise PermissionError("socket ownership")
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
-            conn.settimeout(30)
+            conn.settimeout(timeout)
             conn.connect(str(self.path))
             if (self.verify or peer_uid)(conn)!=self.uid:
                 raise PermissionError("wrong bridge peer")
@@ -165,8 +174,12 @@ class Client:
             result = read_frame(conn,REPLY)
         if result.get("version")!=1 or not isinstance(result.get("status"),str):
             raise ValueError("wrong reply")
-        if op!="health" and (result.get("id")!=fields["id"] or type(result.get("mayHaveSent")) is not bool):
+        if op not in {"health",*LOGIN_OPS} and (result.get("id")!=fields["id"] or type(result.get("mayHaveSent")) is not bool):
             raise ValueError("wrong operation reply")
+        if op=="login_start" and result["status"]=="maintenance":
+            if (not isinstance(result.get("host"),str) or type(result.get("port")) is not int
+                    or not isinstance(result.get("password"),str) or type(result.get("expiresIn")) is not int):
+                raise ValueError("wrong login reply")
         if result["status"]=="completed" and (
             not isinstance(result.get("text"),str) or not 0<len(result["text"].encode())<=TEXT
         ):
@@ -267,8 +280,9 @@ class Job:
 
 
 class Dispatcher:
-    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic,source="finance"):
+    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic,source="finance",login=None):
         self.source = source
+        self.login = login
         self.turns,self.health_fn,self.execute = turns,health,execute
         self.binding,self.coordinated,self.clock = binding,coordinated,clock
         self.lock = threading.Condition()
@@ -303,6 +317,14 @@ class Dispatcher:
 
     def handle(self,header,blocks):
         op = header["op"]
+        if op in LOGIN_OPS:
+            if self.login is None:
+                return {"version":1,"status":"unavailable"}
+            if op=="login_start":
+                return self.login.start(header["seconds"])
+            if op=="login_finish":
+                return self.login.finish()
+            return self.login.status()
         health = self.health()
         if op=="health":
             return health
