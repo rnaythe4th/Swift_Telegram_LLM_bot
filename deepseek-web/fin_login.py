@@ -133,7 +133,7 @@ class Maintenance:
             process = self.process
             status = "unavailable"
             try:
-                for attempt in range(3):
+                for attempt in range(8):
                     try:
                         result = subprocess.run(
                             [sys.executable, str(self.script), "finish"],
@@ -149,7 +149,7 @@ class Maintenance:
                     status = paused.group(1) if paused else "unavailable"
                     if status not in {"loginRequired", "busy", "maintenance", "unavailable", "accountChanged"}:
                         status = "unavailable"
-                    if status != "busy" or attempt == 2:
+                    if status != "busy" or attempt == 7:
                         break
                     time.sleep(2)
             finally:
