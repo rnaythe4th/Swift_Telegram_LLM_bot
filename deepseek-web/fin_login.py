@@ -131,13 +131,27 @@ class Maintenance:
             if not self.script.is_file():
                 return {"version": 1, "status": "unavailable"}
             process = self.process
+            status = "unavailable"
             try:
-                result = subprocess.run(
-                    [sys.executable, str(self.script), "finish"],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                return {"version": 1, "status": "unavailable"}
+                for attempt in range(3):
+                    try:
+                        result = subprocess.run(
+                            [sys.executable, str(self.script), "finish"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        return {"version": 1, "status": "unavailable"}
+                    output = result.stdout.strip()
+                    if result.returncode == 0:
+                        status = "ready"
+                        break
+                    paused = re.search(r"Worker is still paused \((\w+)\)", output)
+                    status = paused.group(1) if paused else "unavailable"
+                    if status not in {"loginRequired", "busy", "maintenance", "unavailable", "accountChanged"}:
+                        status = "unavailable"
+                    if status != "busy" or attempt == 2:
+                        break
+                    time.sleep(2)
             finally:
                 if process is not None:
                     try:
@@ -151,13 +165,6 @@ class Maintenance:
                     close_pipe(process)
                 self.process = None
                 self.session = None
-            output = result.stdout.strip()
-            if result.returncode == 0:
-                return {"version": 1, "status": "ready"}
-            paused = re.search(r"Worker is still paused \((\w+)\)", output)
-            status = paused.group(1) if paused else "unavailable"
-            if status not in {"loginRequired", "busy", "maintenance", "unavailable", "accountChanged"}:
-                status = "unavailable"
             return {"version": 1, "status": status}
 
     def status(self):

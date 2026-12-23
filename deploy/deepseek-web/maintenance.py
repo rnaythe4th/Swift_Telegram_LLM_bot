@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import stat
@@ -166,7 +167,15 @@ def vnc_bind_address():
             raise ValueError("DEEPSEEK_WEB_VNC_BIND must be an IPv4 address")
         return str(address)
     try:
-        result = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3, check=False)
+        command = shutil.which("ip")
+        if command is None:
+            for candidate in ("/sbin/ip", "/usr/sbin/ip", "/bin/ip"):
+                if Path(candidate).is_file():
+                    command = candidate
+                    break
+        if command is None:
+            return "127.0.0.1"
+        result = subprocess.run([command, "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3, check=False)
         candidates = []
         for line in result.stdout.splitlines():
             fields = line.split()
