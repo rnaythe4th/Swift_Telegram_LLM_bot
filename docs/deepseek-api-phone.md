@@ -1,7 +1,7 @@
 # DeepSeek API на телефоне
 
 **Состояние документа:** 24 ноября 2026 года  
-**Устройство:** Xiaomi Mi 5s, Alpine Linux  
+**Устройство на дату конфигурации API:** Xiaomi Mi 5s, Alpine Linux
 **Корень приложения:** `/opt/llmchat`  
 **Релиз API на эту дату:** `releases/deepseek-api-20261124-02`
 
@@ -94,14 +94,14 @@ ssh -p 2222 \
   -o StrictHostKeyChecking=yes \
   -o HostKeyAlgorithms=ssh-ed25519 \
   -o HostKeyAlias='[192.168.0.104]:2222' \
-  root@192.168.100.9
+  root@192.168.100.5
 ```
 
 Команда использует проверку host key. Не заменяйте `StrictHostKeyChecking=yes` на отключённую проверку и не принимайте неожиданный новый ключ без отдельной проверки.
 
 ### Подключение через ZeroTier
 
-Mac и телефон должны быть подключены к одной сети ZeroTier. Адрес телефона в этой сети — `172.22.122.235`, порт SSH — `2222`.
+Mac и телефон должны быть подключены к одной сети ZeroTier. Адрес телефона в этой сети — `172.22.146.24`, порт SSH — `2222`.
 
 ```bash
 ssh -p 2222 \
@@ -112,10 +112,10 @@ ssh -p 2222 \
   -o HostKeyAlgorithms=ssh-ed25519 \
   -o HostKeyAlias='[192.168.0.104]:2222' \
   -o ConnectTimeout=8 \
-  root@172.22.122.235
+  root@172.22.146.24
 ```
 
-`HostKeyAlias` указывает на уже доверенную запись ключа этого телефона в `~/.ssh/known_hosts`. При таймауте проверьте доступность порта с Mac командой `nc -G 5 -vz 172.22.122.235 2222`.
+`HostKeyAlias` указывает на уже доверенную запись ключа этого телефона в `~/.ssh/known_hosts`. При таймауте проверьте доступность порта с Mac командой `nc -G 5 -vz 172.22.146.24 2222`.
 
 ### Постоянный alias в `~/.ssh/config`
 
@@ -123,7 +123,7 @@ ssh -p 2222 \
 
 ```sshconfig
 Host llmchat-phone
-    HostName 192.168.100.9
+    HostName 192.168.100.5
     Port 2222
     User root
     IdentityFile ~/.ssh/milby_phone
@@ -149,10 +149,10 @@ scp -P 2222 \
   -o StrictHostKeyChecking=yes \
   -o HostKeyAlgorithms=ssh-ed25519 \
   -o HostKeyAlias='[192.168.0.104]:2222' \
-  /path/to/file root@192.168.100.9:/tmp/
+  /path/to/file root@192.168.100.5:/tmp/
 ```
 
-Для передачи файлов через ZeroTier укажите получателя `root@172.22.122.235:/tmp/` с тем же `HostKeyAlias`.
+Для передачи файлов через ZeroTier укажите получателя `root@172.22.146.24:/tmp/` с тем же `HostKeyAlias`.
 
 Не копируйте в staging-каталог `.env`, auth-файлы, Firefox-профиль, Cookies или приватные ключи.
 
@@ -213,7 +213,7 @@ VNC доступен только на loopback телефона, порт `1594
      -o HostKeyAlgorithms=ssh-ed25519 \
      -o HostKeyAlias='[192.168.0.104]:2222' \
      -L 15944:127.0.0.1:15944 \
-     root@192.168.100.9
+     root@192.168.100.5
    ```
 
 3. На Mac откройте VNC:

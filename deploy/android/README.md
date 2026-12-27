@@ -1,4 +1,4 @@
-# Xiaomi Mi 5s с Alpine 3.23
+# Samsung Galaxy S21 (SM-G991B) с Alpine 3.23
 
 `llmchat` и `ai-web` имеют отдельные супервизоры runit, конфигурации и ссылки на выпуски. Swift читает Telegram через long polling, а DeepSeek Web использует Firefox и отдельный профиль. Swift, HTTP worker и временный VNC используют локальные порты `18080`, `8766` и `15944` соответственно. Профиль хранится в `/opt/llmchat/data/firefox-profile`.
 
@@ -10,7 +10,7 @@
 
 ## PostgreSQL на телефоне
 
-На Xiaomi Mi 5s сервер PostgreSQL запускается из Termux, где пакеты поддерживают Android без System V IPC. Установите `postgresql` в Termux. В Alpine установите `deploy/android/llmchat-postgres.init` как `/etc/init.d/llmchat-postgres` с правами `0755`. Выполните `/etc/init.d/llmchat-postgres setup` один раз, затем `/etc/init.d/llmchat-postgres start`. Для автозапуска используйте ссылку `/etc/bots.d/35-llmchat-postgres` перед `40-llmchat`. Сервер слушает только `127.0.0.1:5432`. Администрирование через `/etc/init.d/llmchat-postgres psql` использует закрытый Unix-сокет.
+На телефоне сервер PostgreSQL запускается из Termux, где пакеты поддерживают Android без System V IPC. Установите `postgresql` в Termux. В Alpine установите `deploy/android/llmchat-postgres.init` как `/etc/init.d/llmchat-postgres` с правами `0755`. Выполните `/etc/init.d/llmchat-postgres setup` один раз, затем `/etc/init.d/llmchat-postgres start`. Для автозапуска используйте ссылку `/etc/bots.d/35-llmchat-postgres` перед `40-llmchat`. Сервер слушает только `127.0.0.1:5432`. Администрирование через `/etc/init.d/llmchat-postgres psql` использует закрытый Unix-сокет.
 
 Создайте отдельную БД `llmchat` и роль-владельца `llmchat_bot` с паролем SCRAM. Укажите в `/opt/llmchat/.env` значение `DATABASE_URL=postgres://llmchat_bot:PASSWORD@127.0.0.1:5432/llmchat?sslmode=disable`. Оригинальный URL Supabase сохраните отдельно под root с правами `0600`. Сохраните `STATE_ENCRYPTION_KEY`, если он настроен.
 
@@ -38,7 +38,7 @@ runuser -u llmchat -- sv -w 45 up /opt/ai-web/service/web
 
 ## Вход с Mac
 
-Для SSH с Mac доступны локальный адрес `192.168.100.9:2222` и адрес ZeroTier `172.22.122.235:2222`. Если ключ SSH защищён паролем, загрузите его в SSH-агент командой `ssh-add ~/.ssh/milby_phone` перед запуском с `BatchMode=yes`. [Команды SSH и настройки ключа хоста](../../docs/deepseek-api-phone.md#4-ssh-доступ-к-телефону-с-mac)
+Для SSH с Mac доступны локальный адрес `192.168.100.5:2222` и адрес ZeroTier `172.22.146.24:2222`. Если ключ SSH защищён паролем, загрузите его в SSH-агент командой `ssh-add ~/.ssh/milby_phone` перед запуском с `BatchMode=yes`. [Команды SSH и настройки ключа хоста](../../docs/deepseek-api-phone.md#4-ssh-доступ-к-телефону-с-mac)
 
 Владелец Finbot может открыть это окно без SSH: в меню «Настройки» нажать «🔐 Авторизация DeepSeek». Finbot по протоколу finbridge/1 запрашивает временное окно, показывает адрес телефона в ZeroTier и одноразовый пароль VNC, а после входа в браузере проверяет сеанс кнопкой «✅ Вошёл». VNC слушает адрес интерфейса `tun*`/`zt*` (ZeroTier), а при необходимости задаётся явно переменной `DEEPSEEK_WEB_VNC_BIND`. Одноразовый пароль действует до закрытия окна и не записывается в журналы.
 
