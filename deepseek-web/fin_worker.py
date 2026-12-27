@@ -1,6 +1,7 @@
 """Adapter imported by llmchat's existing worker. No driver is constructed here."""
 import json
 import os
+import re
 import shutil
 import stat
 import threading
@@ -25,6 +26,11 @@ class Integration:
         self.worker,self.request_parser = worker,request_parser
         self.swift_seen = False
         self.news_server = None
+        self.client_servers = []
+        clients = json.loads(os.getenv("AI_WEB_CLIENTS", "[]"))
+        if not isinstance(clients, list) or len(clients) > 8:
+            raise ValueError("AI Web clients")
+        self.clients = clients
         # Opt out explicitly. A missing socket alone still means legacy heartbeat mode.
         self.news_enabled = os.getenv("FINBRIDGE_NEWS_ENABLED") != "false"
         self.news_socket = os.getenv("FINBRIDGE_NEWS_SOCKET") if self.news_enabled else None
@@ -53,10 +59,10 @@ class Integration:
         self.dispatcher = self.server = None
         self.login = None
         self.attachment_root = parent
-        if self.enabled:
+        if self.enabled or self.clients:
             # Firefox needs a real path for upload, but receipt bytes must not reach persistent storage.
             if not Path("/dev/shm").is_mount():
-                raise PermissionError("finance requires a RAM attachment mount")
+                raise PermissionError("shared browser requires a RAM attachment mount")
             self.attachment_root = finance_attachment_root()
             self.attachment_root.mkdir(mode=0o700,exist_ok=True)
             private(self.attachment_root,True)
@@ -66,10 +72,13 @@ class Integration:
                 shutil.rmtree(directory)
 
             if worker.idle_seconds is not None or not worker.heavy_gate or getattr(worker.browser,"is_api",False):
-                raise ValueError("finance requires shared browser with no idle timer")
-            protected = Path(os.environ["FINBRIDGE_PRIVATE_MOUNT"]).resolve()
+                raise ValueError("shared browser requires no idle timer and memory admission")
+            mount = (os.environ["FINBRIDGE_PRIVATE_MOUNT"] if self.enabled else
+                     os.getenv("AI_WEB_PRIVATE_MOUNT") or os.environ["FINBRIDGE_PRIVATE_MOUNT"])
+            protected = Path(mount).resolve()
             if not protected.is_mount() or parent!=parent.resolve() or not parent.is_relative_to(protected):
-                raise PermissionError("finance attachment mount")
+                raise PermissionError("shared attachment mount")
+        if self.enabled:
             self.fin_uid = int(os.environ["FINBRIDGE_UID"])
             if self.news_enabled:
                 self.ainews_uid = int(os.environ["FINBRIDGE_AINEWS_UID"])
@@ -92,7 +101,7 @@ class Integration:
                     if self.ainews_uid in {0,self.fin_uid,os.geteuid()}:
                         raise ValueError("distinct news uid required")
                     news = Dispatcher(self.turns,worker.health,self.execute,self.binding,
-                                      self.coordinated,source="news")
+                                      self.news_coordinated,source="news")
                     try:
                         self.news_server = Server(self.news_socket,self.ainews_uid,news,
                             gid=int(os.environ["FINBRIDGE_NEWS_GID"]),news_peer=self.observe_news)
@@ -104,6 +113,48 @@ class Integration:
                     self.server.close()
                 self.dispatcher.stop.set()
                 raise
+        try:
+            self.register_clients()
+        except (OSError, ValueError, KeyError, TypeError):
+            self.close()
+            raise
+
+    def register_clients(self):
+        if not self.clients:
+            return
+        if os.getenv("FINBRIDGE_TURNS") != "true":
+            raise ValueError("AI Web clients require coordinated Swift")
+        used_ids = set()
+        used_uids = {0, os.geteuid()}
+        if self.enabled:
+            used_uids.add(self.fin_uid)
+            if self.news_enabled:
+                used_uids.add(self.ainews_uid)
+        for client in self.clients:
+            if not isinstance(client, dict) or set(client) != {"id", "uid", "gid", "socket", "providers"}:
+                raise ValueError("AI Web client fields")
+            name, uid, gid = client["id"], client["uid"], client["gid"]
+            if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name)
+                    or name in used_ids or type(uid) is not int or uid <= 0 or uid in used_uids
+                    or type(gid) is not int or gid <= 0 or not isinstance(client["socket"], str)
+                    or client["providers"] != ["deepseek"]):
+                raise ValueError("AI Web client registration")
+            used_ids.add(name)
+            used_uids.add(uid)
+            dispatcher = Dispatcher(self.turns, self.worker.health, self.execute,
+                                    self.account_binding, lambda: True, source="client:" + name,
+                                    job_lifetime=420, renew_on_status=False)
+            try:
+                server = Server(client["socket"], uid, dispatcher, gid=gid, generic=True)
+            except Exception:
+                dispatcher.stop.set()
+                raise
+            self.client_servers.append(server)
+
+    def account_binding(self):
+        if self.worker.marker is None:
+            return None
+        return str(self.worker.marker), self.worker.gate_revision
 
     def idle(self):
         health = self.worker.health()
@@ -128,12 +179,17 @@ class Integration:
             # Swift requests must acquire a turn even before the first hello.
             return True
         if self.news_socket:
-            pid,stamp = self.news_peer
-            return pid is not None and time.monotonic()-stamp<8
+            # Socket clients participate through the same scheduler. Their
+            # absence cannot disable finance or Swift.
+            return True
 
         return self.swift_seen and participating(
             "/run/bot-resources/ainews.heartbeat",self.ainews_uid,self.worker.heavy_gate.path
         )
+
+    def news_coordinated(self):
+        pid, stamp = self.news_peer
+        return pid is not None and time.monotonic() - stamp < 8
 
     def route(self,action,payload):
         if action=="hello":
@@ -161,9 +217,10 @@ class Integration:
                 return False
         if action in {"status","cancel"}:
             return True
-        if not self.swift_seen and not self.enabled:
+        if not self.swift_seen and not self.enabled and not self.clients:
             return True
-        if self.news_enabled and not self.news_socket and not self.swift_seen and not self.dispatcher.jobs:
+        if (self.enabled and not self.clients and self.news_enabled and not self.news_socket
+                and not self.swift_seen and not self.dispatcher.jobs):
             return True  # Legacy Swift works until handshake. Finance stays unavailable.
         return self.turns.owns("swift",str(request.id),token)
 
@@ -189,7 +246,8 @@ class Integration:
                    "accountMarker":str(worker.marker),"prompt":job.prompt,
                    "deepThink":job.deep_think,"webSearch":False,"attachmentNames":names}
         def make(action,values=payload):
-            return replace(self.request_parser(values,action),source="finance")
+            return replace(self.request_parser(values, action), source="stateless",
+                           attachments_in_ram=bool(self.enabled or self.clients))
         prepare = make("prepare")
         def watch():
             while not stop.wait(.2):
@@ -254,6 +312,8 @@ class Integration:
                     marker.unlink(missing_ok=True)
 
     def close(self):
+        for server in self.client_servers:
+            server.close()
         if self.login:
             self.login.close()
         if self.news_server:

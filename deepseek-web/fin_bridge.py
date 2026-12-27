@@ -89,13 +89,13 @@ def is_v4(value):
 LOGIN_OPS = {"login_start","login_finish","login_status"}
 
 
-def validate(value, *, news=False):
+def validate(value, *, news=False, generic=False):
     op = value.get("op")
     if type(value.get("v")) is not int or value["v"]!=1 or not isinstance(op,str) or op not in {
         "health","submit","status","cancel","ack","login_start","login_finish","login_status"
     }:
         raise ValueError("operation")
-    if op in LOGIN_OPS and news:
+    if op in LOGIN_OPS and (news or generic):
         raise ValueError("operation")
     expected = {"v","op"}
     if op=="login_start":
@@ -111,7 +111,8 @@ def validate(value, *, news=False):
         kind,prompt,files = value.get("kind"),value.get("prompt"),value.get("files")
         if "deepThink" in value and kind=="vision" and type(value["deepThink"]) is bool:
             expected.add("deepThink")
-        if kind not in (("news",) if news else ("vision","text","insights")) or not isinstance(prompt,str) or not prompt.strip() or "\0" in prompt:
+        kinds = ("news",) if news else ("vision", "text") if generic else ("vision", "text", "insights")
+        if kind not in kinds or not isinstance(prompt,str) or not prompt.strip() or "\0" in prompt:
             raise ValueError("prompt")
         if len(prompt.encode())>10500 or len(prompt.encode("utf-16-le"))>24000:
             raise ValueError("prompt size")
@@ -204,37 +205,52 @@ class Turns:
         self.tickets = {}
         self.sequence = itertools.count()
         self.active = None
-        self.swift_count = 0
 
-    def acquire(self,source,identifier):
-        now = self.clock()
-        duration = SWIFT_LEASE if source=="swift" else RECEIPT_LEASE
+    def _expire(self, now):
+        for key, entry in list(self.tickets.items()):
+            if entry.expires <= now and entry is not self.active:
+                self.tickets.pop(key)
+        if self.active and self.active.expires <= now and self.ready():
+            self.tickets.pop((self.active.source, self.active.id), None)
+            self.active = None
+
+    def enqueue(self, source, identifier, duration=None):
+        """Reserve a FIFO position at admission, without starting browser work."""
         with self.lock:
-            for key,entry in list(self.tickets.items()):
-                if entry.expires<=now and entry is not self.active:
-                    self.tickets.pop(key)
-            if self.active and self.active.expires<=now and self.ready():
-                self.tickets.pop((self.active.source,self.active.id),None)
-                self.active = None
-            key = source,identifier
+            now = self.clock()
+            self._expire(now)
+            key = source, identifier
             ticket = self.tickets.get(key)
-            if not ticket:
-                if len(self.tickets)>=18:
+            if duration is None:
+                duration = SWIFT_LEASE if source == "swift" else RECEIPT_LEASE
+            if ticket is None:
+                if len(self.tickets) >= 18:
                     return None
-                ticket = self.tickets[key] = Ticket(source,identifier,now+duration,next(self.sequence))
-            ticket.expires = now+duration
+                ticket = Ticket(source, identifier, now + duration, next(self.sequence))
+                self.tickets[key] = ticket
+            ticket.expires = now + duration
+            return ticket
+
+    def acquire(self, source, identifier, duration=None):
+        with self.lock:
+            ticket = self.enqueue(source, identifier, duration)
+            if ticket is None:
+                return None
             if self.active is ticket:
                 return ticket
             if self.active or not self.ready():
                 return None
-            finance = next((t for t in self.tickets.values() if t.source!="swift"),None)
-            swift = next((t for t in self.tickets.values() if t.source=="swift"),None)
-            chosen = finance if finance and (not swift or self.swift_count>=2) else swift
-            if chosen is not ticket:
+            if next(iter(self.tickets.values())) is not ticket:
                 return None
             self.active = ticket
-            self.swift_count = self.swift_count+1 if source=="swift" else 0
             return ticket
+
+    def defer(self, source, identifier, token):
+        """Release the browser after a temporary refusal, keeping queue order."""
+        with self.lock:
+            ticket = self.active
+            if ticket and (ticket.source, ticket.id, ticket.token) == (source, identifier, token):
+                self.active = None
 
     def owns(self,source,identifier,token):
         with self.lock:
@@ -262,12 +278,12 @@ class Turns:
 
 
 class Job:
-    def __init__(self,header,blocks,now):
+    def __init__(self,header,blocks,now,lifetime=RECEIPT_LEASE):
         self.id,self.prompt,self.kind = header["id"],header["prompt"],header["kind"]
         self.deep_think = header.get("deepThink",True)
         self.digest = hashlib.sha256(pack(header)).digest()
         self.blocks = blocks
-        self.expires = now+RECEIPT_LEASE
+        self.expires = now+lifetime
         self.state = "queued"
         self.sent = False
         self.stop = threading.Event()
@@ -281,8 +297,11 @@ class Job:
 
 
 class Dispatcher:
-    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic,source="finance",login=None):
+    def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic, source="finance",
+                 login=None, job_lifetime=RECEIPT_LEASE, renew_on_status=True):
         self.source = source
+        self.job_lifetime = job_lifetime
+        self.renew_on_status = renew_on_status
         self.login = login
         self.turns,self.health_fn,self.execute = turns,health,execute
         self.binding,self.coordinated,self.clock = binding,coordinated,clock
@@ -314,7 +333,9 @@ class Dispatcher:
             return {"version":1,"status":status,"photos":bool(upstream.get("supportsAttachments")),
                     **({"visionDeepThink":True} if self.source=="finance" else {}),
                     "browserWarm":bool(upstream.get("browserWarm")),"coordinated":coordinated,
-                    "generation":self.generation}
+                    "generation":self.generation,"provider":"deepseek",
+                    "browserRunning":bool(upstream.get("browserRunning")),
+                    **({"diagnostic":upstream["diagnostic"]} if upstream.get("diagnostic") else {})}
 
     def handle(self,header,blocks):
         op = header["op"]
@@ -337,21 +358,26 @@ class Dispatcher:
                 return answer("accountChanged",op!="submit")
             job = self.jobs.get(identifier)
             if op=="submit":
-                if health["status"] not in {"ready","busy","warming"}:
-                    return answer(health["status"])
                 if job:
                     return job.response() if job.digest==hashlib.sha256(pack(header)).digest() else answer("rejected")
+                if health["status"] not in {"ready","busy","warming"}:
+                    return answer(health["status"])
                 if any(j.state=="queued" for j in self.jobs.values()) or len(self.jobs)>=128:
                     return answer("busy")
                 if header["kind"]=="vision" and not health["photos"]:
                     return answer("attachmentsUnavailable")
-                job = self.jobs[identifier] = Job(header,blocks,self.clock())
+                if self.turns.enqueue(self.source, identifier, self.job_lifetime) is None:
+                    return answer("busy")
+                job = self.jobs[identifier] = Job(header,blocks,self.clock(),self.job_lifetime)
                 self.lock.notify()
                 return job.response()
             if not job:
                 return answer("uncertain",True)
-            if op=="status" and job.state in {"queued","running"} and not job.sent and job.expires>self.clock():
-                job.expires = self.clock()+RECEIPT_LEASE
+            if (op == "status" and self.renew_on_status and job.state in {"queued", "running"}
+                    and not job.sent and job.expires > self.clock()):
+                job.expires = self.clock() + self.job_lifetime
+                if job.state == "queued":
+                    self.turns.enqueue(self.source, identifier, self.job_lifetime)
             if op=="cancel":
                 job.stop.set()
             if op=="ack" and job.state not in {"queued","running"}:
@@ -369,6 +395,10 @@ class Dispatcher:
                     if job.state=="queued" and (job.expires<=now or job.stop.is_set()):
                         job.state,job.blocks,job.expires = "cancelled",(),now+600
                         self.turns.release(self.source,identifier)
+                    elif job.state=="queued" and available["status"] not in {"ready","busy","warming"}:
+                        # A paused provider cannot hold the global queue hostage.
+                        job.state,job.blocks,job.expires = available["status"],(),now+600
+                        self.turns.release(self.source,identifier)
                     elif job.state=="queued":
                         pending.append(job)
                     elif job.state!="running" and job.expires<now:
@@ -377,7 +407,7 @@ class Dispatcher:
                     self.lock.wait(.25)
                     continue
                 job = pending[0]
-            ticket = self.turns.acquire(self.source,job.id)
+            ticket = self.turns.acquire(self.source, job.id, self.job_lifetime)
             if ticket is None:
                 self.stop.wait(.2)
                 continue
@@ -398,12 +428,12 @@ class Dispatcher:
                     status,text = "rejected",None
             except Exception:
                 status,text = ("uncertain" if job.sent else "unavailable"),None
-            finally:
-                self.turns.release(self.source,job.id,ticket.token)
             with self.lock:
                 if status=="busy" and not job.sent and still_allowed() and job.expires>self.clock():
+                    self.turns.defer(self.source,job.id,ticket.token)
                     job.state = "queued"
                 else:
+                    self.turns.release(self.source,job.id,ticket.token)
                     job.state,job.text,job.blocks,job.expires = status,text,(),self.clock()+600
             self.stop.wait(.15)
 
@@ -444,8 +474,9 @@ def bind_listener(sock, path, gid):
 
 
 class Server:
-    def __init__(self,path,allowed_uid,dispatcher,*,verify=None,gid=None,news_peer=None):
+    def __init__(self,path,allowed_uid,dispatcher,*,verify=None,gid=None,news_peer=None,generic=False):
         self.news_peer = news_peer
+        self.generic = generic
         self.path,self.allowed_uid,self.dispatcher = Path(path),allowed_uid,dispatcher
         self.verify,self.gid = verify,gid
         if verify is None:
@@ -483,7 +514,7 @@ class Server:
                 if (self.verify or peer_uid)(conn)!=self.allowed_uid:
                     return
                 header = read_frame(conn)
-                validate(header,news=self.news_peer is not None)
+                validate(header,news=self.news_peer is not None,generic=self.generic)
                 if self.news_peer and header["op"]=="health":
                     pid,_,_ = struct.unpack("3i",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
                     self.news_peer(pid)

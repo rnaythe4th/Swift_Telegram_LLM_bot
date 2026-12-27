@@ -294,6 +294,7 @@ class BrowserFailure(Exception):
     remote_id: str | None = None
     retry_after: int | None = None
     may_have_sent: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -350,7 +351,9 @@ def history_prefix(earlier, later):
 
 def classify_alert(message):
     message = message.casefold()
-    if re.search(r"sign in|log in|verify|captcha|войдите|проверка|验证|登录", message):
+    if re.search(r"captcha|verify (?:that )?you(?: are|'re) human|human verification|проверка на робота|人机验证", message):
+        return BrowserFailure("loginRequired", reason="captchaRequired")
+    if re.search(r"sign in|log in|verify|войдите|проверка|验证|登录", message):
         return BrowserFailure("loginRequired")
     if re.search(r"server is busy|temporarily overloaded|сервер перегружен|服务器繁忙", message):
         return BrowserFailure("busy")
@@ -510,8 +513,10 @@ class Browser:
             if here.hostname and here.hostname.endswith(".deepseek.com"):
                 raise BrowserFailure("loginRequired")
             raise BrowserFailure("unknownUI")
+        if self._visible(driver, 'iframe[src*="captcha" i], iframe[src*="challenges.cloudflare.com"]'):
+            raise BrowserFailure("loginRequired", reason="captchaRequired")
         if re.search(r"/(sign[-_]?in|sign[-_]?up|log[-_]?in|verify)(/|$)", here.path, re.I) or self._visible(
-            driver, 'input[type="password"], iframe[src*="captcha" i], iframe[src*="challenges.cloudflare.com"]',
+            driver, 'input[type="password"]',
         ):
             raise BrowserFailure("loginRequired")
         for alert in self._elements(driver, ALERT) if check_alerts else ():
@@ -698,7 +703,7 @@ class Browser:
 
     @staticmethod
     def _attachment_paths(request):
-        parent = (finance_attachment_root() if request.source=="finance" and os.getenv("FINBRIDGE_ENABLED")=="true"
+        parent = (finance_attachment_root() if request.attachments_in_ram
                   else Path(os.environ.get("TMPDIR", "/tmp")))
         root = parent / f"llmchat-attachments-{request.attachment_batch_id}"
         try:
@@ -860,7 +865,7 @@ class Browser:
             deadline = generation_deadline if accepted else min(generation_deadline, confirmation_deadline)
             state = self._read_history(driver, stop, deadline, known)
             text, confirmed, complete = self._match(state, request, prepared) if state else (None, False, False)
-            if request.source=="finance" and time.monotonic() >= next_check:
+            if request.source=="stateless" and time.monotonic() >= next_check:
                 LOG.info("shared response: accepted=%s body=%s stopping=%s complete=%s",
                          confirmed, bool(text), state and state.get("stopping"), complete)
                 next_check = time.monotonic()+30
@@ -897,7 +902,7 @@ class Browser:
                     pass
             elif status == "cancelled" or status == "unknownUI":
                 status = "uncertain"
-            raise BrowserFailure(status, accepted, remote_id, error.retry_after, may_have_sent) from None
+            raise BrowserFailure(status, accepted, remote_id, error.retry_after, may_have_sent, error.reason) from None
         except Exception:
             raise BrowserFailure("uncertain", accepted, remote_id, may_have_sent=True) from None
 

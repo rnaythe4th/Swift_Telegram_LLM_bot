@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import tempfile
@@ -163,6 +164,17 @@ class FinanceWorkerTests(unittest.TestCase):
                 finally:
                     bridge.close()
                 self.assertFalse((root/"finance.sock").exists())
+                with patch.dict(os.environ, {"FINBRIDGE_NEWS_ENABLED": "true",
+                                             "FINBRIDGE_AINEWS_UID": str(os.geteuid()+2),
+                                             "FINBRIDGE_NEWS_GID": str(os.getegid())}):
+                    bridge = Integration(worker, parse_request)
+                    try:
+                        self.assertTrue(bridge.coordinated())
+                        self.assertFalse(bridge.news_coordinated())
+                        self.assertEqual(bridge.dispatcher.health()["status"], "ready")
+                        self.assertEqual(bridge.news_server.dispatcher.health()["status"], "unavailable")
+                    finally:
+                        bridge.close()
 
     def test_isolated_news_requests_and_competing_turns(self):
         from fin_bridge import Turns, validate
@@ -188,3 +200,139 @@ class FinanceWorkerTests(unittest.TestCase):
         self.assertIsNone(turns.acquire("finance","3"))
         turns.release("news","2",news.token)
         self.assertTrue(turns.acquire("finance","3"))
+
+    def test_fifo_reserves_position_at_submission_and_runs_without_polling(self):
+        from fin_bridge import Dispatcher, Turns
+
+        ready = threading.Event()
+        turns = Turns(ready.is_set)
+        seen = []
+        health = lambda: {"status": "ready", "browserWarm": True, "supportsAttachments": True}
+
+        def execute(job, allowed, mark_sent):
+            self.assertTrue(allowed())
+            mark_sent()
+            seen.append(job.prompt)
+            return "completed", job.prompt
+
+        finance = Dispatcher(turns, health, execute, lambda: "binding", lambda: True)
+        news = Dispatcher(turns, health, execute, lambda: "binding", lambda: True, source="news")
+        for dispatcher in (finance, news):
+            self.addCleanup(dispatcher.thread.join, 2)
+            self.addCleanup(dispatcher.stop.set)
+
+        def submit(dispatcher, prompt, kind):
+            header = dict(v=1, op="submit", id=str(uuid4()), generation=dispatcher.generation,
+                          kind=kind, prompt=prompt, files=[])
+            result = dispatcher.handle(header, ())
+            self.assertEqual(result["status"], "queued")
+            return header
+
+        first = submit(finance, "first", "text")
+        second = submit(news, "second", "news")
+        self.assertIsNone(turns.acquire("swift", "third"))
+        ready.set()
+        until(lambda: finance.jobs[first["id"]].state == "completed" and
+              news.jobs[second["id"]].state == "completed")
+        self.assertEqual(seen, ["first", "second"])
+        self.assertTrue(turns.acquire("swift", "third"))
+        self.assertEqual(finance.handle(first, ())["text"], "first")
+        self.assertEqual(seen, ["first", "second"])
+
+    def test_fifo_expiration_and_retry(self):
+        from fin_bridge import Turns, SWIFT_LEASE
+
+        now = [0]
+        turns = Turns(lambda: True, clock=lambda: now[0])
+        first = turns.acquire("finance", "first")
+        self.assertIsNone(turns.acquire("swift", "second"))
+        self.assertIsNone(turns.acquire("news", "third"))
+        turns.defer("finance", "first", first.token)
+        self.assertIsNone(turns.acquire("swift", "second"))
+        self.assertEqual(turns.acquire("finance", "first"), first)
+        turns.release("finance", "first", first.token)
+        now[0] += SWIFT_LEASE - 1
+        self.assertIsNone(turns.acquire("news", "third"))
+        now[0] += 2
+        self.assertIsNotNone(turns.acquire("news", "third"))
+
+    def test_registered_clients_work_without_finbot_and_isolate_results(self):
+        from fin_bridge import Client, validate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lock = root / "heavy.lock"
+            lock.touch()
+            browser = ReusableBrowser(root)
+            browser.release.set()
+            worker = Worker(browser, idle_seconds=None, heavy_gate=Gate(lock, test=True))
+            try:
+                until(lambda: worker.health().get("browserWarm"))
+                worker.marker = uuid4()
+                registrations = [dict(id=name, uid=os.geteuid()+index+1, gid=os.getegid() or 1,
+                                      socket=str(root / (name + ".sock")), providers=["deepseek"])
+                                 for index, name in enumerate(("alpha", "beta"))]
+                env = {"TMPDIR": str(root), "FINBRIDGE_ENABLED": "false", "FINBRIDGE_TURNS": "true",
+                       "AI_WEB_PRIVATE_MOUNT": str(root), "AI_WEB_CLIENTS": json.dumps(registrations)}
+                with patch.dict(os.environ, env), patch.object(Path, "is_mount", return_value=True), \
+                        patch("fin_worker.finance_attachment_root", return_value=root / "ram"), \
+                        patch("fin_bridge.validate_path"):
+                    bridge = Integration(worker, parse_request)
+                    try:
+                        self.assertIsNone(bridge.server)
+                        self.assertEqual(len(bridge.client_servers), 2)
+                        first, second = [server.dispatcher for server in bridge.client_servers]
+                        for server in bridge.client_servers:
+                            server.verify = lambda connection, uid=server.allowed_uid: uid
+                        alpha = Client(root / "alpha.sock", os.geteuid(), verify=lambda _: os.geteuid())
+                        beta = Client(root / "beta.sock", os.geteuid(), verify=lambda _: os.geteuid())
+                        self.assertEqual(alpha.request("health")["generation"], first.generation)
+                        self.assertEqual(beta.request("health")["generation"], second.generation)
+                        identifier = str(uuid4())
+                        header = dict(v=1, op="submit", id=identifier, generation=first.generation,
+                                      kind="text", prompt="alpha", files=[])
+                        self.assertEqual(alpha.request("submit", id=identifier, generation=first.generation,
+                                                       kind="text", prompt="alpha")["status"], "queued")
+                        other = dict(header, generation=second.generation, prompt="beta")
+                        self.assertEqual(beta.request("submit", id=identifier, generation=second.generation,
+                                                      kind="text", prompt="beta")["status"], "queued")
+                        until(lambda: all(d.jobs[identifier].state == "completed" for d in (first, second)))
+                        self.assertEqual(alpha.request("status", id=identifier, generation=first.generation)["text"], "alpha")
+                        self.assertEqual(beta.request("status", id=identifier, generation=second.generation)["text"], "beta")
+                        self.assertEqual(first.handle(header, ())["text"], "alpha")
+                        self.assertEqual(second.handle(other, ())["text"], "beta")
+                        self.assertEqual(second.handle(header, ())["status"], "accountChanged")
+                        self.assertEqual(browser.send_count, 2)
+                        self.assertEqual(browser.starts, 1)
+                        bridge.client_servers[0].verify = lambda _: registrations[1]["uid"]
+                        with self.assertRaises((OSError, ValueError)):
+                            alpha.request("health")
+                        with self.assertRaises(ValueError):
+                            validate({"v": 1, "op": "login_status"}, generic=True)
+                        with self.assertRaises(ValueError):
+                            validate(dict(header, kind="insights"), generic=True)
+                    finally:
+                        bridge.close()
+            finally:
+                worker.shutdown()
+
+    def test_registered_job_survives_client_silence_past_legacy_lease(self):
+        from fin_bridge import Dispatcher, Turns, RECEIPT_LEASE
+
+        ready = threading.Event()
+        now = [0]
+        clock = lambda: now[0]
+        turns = Turns(ready.is_set, clock=clock)
+        health = lambda: {"status": "ready", "browserWarm": True}
+        dispatcher = Dispatcher(turns, health, lambda job, *_: ("completed", job.prompt),
+                                lambda: "binding", lambda: True, clock=clock,
+                                source="client:alpha", job_lifetime=420, renew_on_status=False)
+        self.addCleanup(dispatcher.thread.join, 2)
+        self.addCleanup(dispatcher.stop.set)
+        header = dict(v=1, op="submit", id=str(uuid4()), generation=dispatcher.generation,
+                      kind="text", prompt="accepted", files=[])
+        self.assertEqual(dispatcher.handle(header, ())["status"], "queued")
+        now[0] += RECEIPT_LEASE + 1
+        ready.set()
+        until(lambda: dispatcher.jobs[header["id"]].state == "completed")
+        self.assertEqual(dispatcher.handle(header, ())["text"], "accepted")

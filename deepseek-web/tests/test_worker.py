@@ -232,6 +232,34 @@ class WorkerTest(unittest.TestCase):
         self.addCleanup(restarted.shutdown)
         self.assertEqual(restarted.health()["status"], "maintenance")
 
+    def test_captcha_health_keeps_warm_session_and_legacy_login_status(self):
+        from browser import classify_alert
+
+        self.assertEqual(classify_alert("Please verify you are human").reason, "captchaRequired")
+        self.assertIsNone(classify_alert("Please log in").reason)
+        self.worker.shutdown()
+        original = self.browser.verify
+
+        def captcha(stop):
+            original(stop)
+            raise BrowserFailure("loginRequired", reason="captchaRequired")
+
+        self.browser.verify = captcha
+        worker = Worker(self.browser, idle_seconds=None)
+        self.addCleanup(worker.shutdown)
+        self.assertTrue(self.browser.verifying.wait(2))
+        deadline = time.monotonic() + 2
+        while worker.health()["status"] == "warming" and time.monotonic() < deadline:
+            time.sleep(.025)
+        self.assertEqual(worker.health()["status"], "loginRequired")
+        self.assertEqual(worker.health()["diagnostic"], "captchaRequired")
+        self.assertIsNotNone(self.browser.session)
+        worker.shutdown()
+        restarted = Worker(self.browser, idle_seconds=None)
+        self.addCleanup(restarted.shutdown)
+        self.assertEqual(restarted.health()["status"], "loginRequired")
+        self.assertEqual(restarted.health()["diagnostic"], "captchaRequired")
+
     def test_parse_swift_uuid_and_rejects_path_or_prompt_injection(self):
         data = {"version": 1, "operationID": str(self.request.id).upper(),
                 "accountEpoch": str(self.request.account_epoch).upper(), "prompt": self.request.prompt}
@@ -290,7 +318,7 @@ class HTTPTest(unittest.TestCase):
         self.assertEqual(self.request("/v1/health", token=None)[0], 401)
         self.assertEqual(self.request("/v1/health", token="wrong")[0], 401)
         self.assertEqual(self.request("/v1/health")[1], {
-            "version": 1, "status": "ready", "ready": True, "supportsAttachments": False,
+            "version": 1, "status": "ready", "ready": True, "supportsAttachments": False, "provider": "deepseek",
         })
         self.assertEqual(self.request("/v1/prepare", {"version": 1})[0], 400)
         self.assertEqual(self.request("/v1/prepare", self.payload)[1]["status"], "prepared")
