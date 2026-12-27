@@ -1,4 +1,5 @@
 """finbridge/1 framing, credential verification and shared turn scheduler."""
+import fcntl
 import hashlib
 import itertools
 import json
@@ -407,6 +408,41 @@ class Dispatcher:
             self.stop.wait(.15)
 
 
+def bind_listener(sock, path, gid):
+    """Linux Deploy keeps /run across reboots. Recover only our dead socket."""
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Serialize the gap between bind and listen, when a probe would see ECONNREFUSED.
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            old = path.lstat()
+        except FileNotFoundError:
+            old = None
+        if old is not None:
+            if (not stat.S_ISSOCK(old.st_mode) or old.st_uid != os.geteuid()
+                    or old.st_nlink != 1 or stat.S_IMODE(old.st_mode) != 0o660
+                    or gid is not None and old.st_gid != gid):
+                raise PermissionError("unexpected bridge socket")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    if not os.path.samestat(old, path.lstat()):
+                        raise PermissionError("bridge socket changed")
+                    path.unlink()
+                else:
+                    raise FileExistsError("bridge already running")
+        sock.bind(str(path))
+        if gid is not None:
+            os.chown(path, -1, gid)
+        os.chmod(path, 0o660)
+        sock.listen(12)
+        return path.lstat()
+    finally:
+        os.close(directory)
+
+
 class Server:
     def __init__(self,path,allowed_uid,dispatcher,*,verify=None,gid=None,news_peer=None):
         self.news_peer = news_peer
@@ -418,12 +454,11 @@ class Server:
         self.readers = threading.BoundedSemaphore(8)
         self.submitters = threading.BoundedSemaphore(2)
         self.closed = threading.Event()
-        self.sock.bind(str(self.path))  # Existing paths are never unlinked automatically.
-        if gid is not None:
-            os.chown(self.path,-1,gid)
-        os.chmod(self.path,0o660)
-        self.node = self.path.lstat()
-        self.sock.listen(12)
+        try:
+            self.node = bind_listener(self.sock, self.path, gid)
+        except OSError:
+            self.sock.close()
+            raise
         self.sock.settimeout(.3)
         self.thread = threading.Thread(target=self.listen,daemon=True,name="fin-socket")
         self.thread.start()

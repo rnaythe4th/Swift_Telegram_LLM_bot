@@ -25,7 +25,9 @@ class Integration:
         self.worker,self.request_parser = worker,request_parser
         self.swift_seen = False
         self.news_server = None
-        self.news_socket = os.getenv("FINBRIDGE_NEWS_SOCKET")
+        # Opt out explicitly. A missing socket alone still means legacy heartbeat mode.
+        self.news_enabled = os.getenv("FINBRIDGE_NEWS_ENABLED") != "false"
+        self.news_socket = os.getenv("FINBRIDGE_NEWS_SOCKET") if self.news_enabled else None
         self.news_peer = (None,0)
         self.epoch = str(uuid4())
         self.reserved = set()
@@ -69,7 +71,10 @@ class Integration:
             if not protected.is_mount() or parent!=parent.resolve() or not parent.is_relative_to(protected):
                 raise PermissionError("finance attachment mount")
             self.fin_uid = int(os.environ["FINBRIDGE_UID"])
-            self.ainews_uid = int(os.environ["FINBRIDGE_AINEWS_UID"])
+            if self.news_enabled:
+                self.ainews_uid = int(os.environ["FINBRIDGE_AINEWS_UID"])
+            elif os.getenv("FINBRIDGE_TURNS") != "true":
+                raise ValueError("finance-only integration requires coordinated Swift")
             self.socket_group = int(os.environ["FINBRIDGE_GID"])
             if self.fin_uid in {0,os.geteuid()}:
                 raise ValueError("separate restricted finance uid required")
@@ -119,6 +124,9 @@ class Integration:
             self.news_peer = (pid,time.monotonic())
 
     def coordinated(self):
+        if not self.news_enabled:
+            # Swift requests must acquire a turn even before the first hello.
+            return True
         if self.news_socket:
             pid,stamp = self.news_peer
             return pid is not None and time.monotonic()-stamp<8
@@ -155,7 +163,7 @@ class Integration:
             return True
         if not self.swift_seen and not self.enabled:
             return True
-        if not self.news_socket and not self.swift_seen and not self.dispatcher.jobs:
+        if self.news_enabled and not self.news_socket and not self.swift_seen and not self.dispatcher.jobs:
             return True  # Legacy Swift works until handshake. Finance stays unavailable.
         return self.turns.owns("swift",str(request.id),token)
 

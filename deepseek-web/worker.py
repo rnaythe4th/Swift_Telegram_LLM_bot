@@ -461,6 +461,10 @@ class Worker:
             result = reply(request, "completed", True, remoteChatID=answer.remote_id,
                            remoteTail=answer.tail, text=answer.text, formattedText=answer.formatted_text, mayHaveSent=True)
         except BrowserFailure as error:
+            # Selenium messages may include URLs or page content.
+            cause = error.__cause__ or error.__context__
+            LOG.warning("browser %s status=%s accepted=%s cause=%s", operation.phase, error.status,
+                        error.accepted or operation.accepted, type(cause).__name__ if cause else "-")
             result = reply(request, error.status, error.accepted or operation.accepted,
                            remoteChatID=error.remote_id or operation.candidate_id,
                            retryAfterSeconds=error.retry_after,

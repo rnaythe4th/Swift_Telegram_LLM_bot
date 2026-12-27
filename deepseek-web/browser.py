@@ -441,6 +441,11 @@ class Browser:
         if os.getenv("FINBRIDGE_ENABLED")=="true":
             options.set_preference("browser.cache.disk.enable", False)
             options.set_preference("browser.cache.offline.enable", False)
+            # On the phone, audio decoding can terminate Firefox's utility
+            # process with SIGSYS and take down the WebDriver session. These
+            # text/image jobs need no audio. Don't fall back to another decoder.
+            options.set_preference("media.utility-process.enabled", False)
+            options.set_preference("media.allow-audio-non-utility", False)
         options.add_argument("-profile")
         options.add_argument(str(self.profile))
         options.add_argument("-headless")

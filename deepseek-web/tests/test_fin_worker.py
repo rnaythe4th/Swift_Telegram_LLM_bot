@@ -1,4 +1,5 @@
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -7,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from fin_bridge import Job
+from fin_bridge import Job, bind_listener
 from fin_worker import Integration
 from heavy_resources import Deferred, Gate
 from test_worker import FakeBrowser
@@ -40,6 +41,27 @@ def until(ready):
 
 
 class FinanceWorkerTests(unittest.TestCase):
+    def test_persistent_run_socket_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"bridge.sock"
+            with socket.socket(socket.AF_UNIX) as old:
+                bind_listener(old, path, None)
+                with socket.socket(socket.AF_UNIX) as other, self.assertRaises(FileExistsError):
+                    bind_listener(other, path, None)
+                with old.accept()[0]:
+                    pass
+            with socket.socket(socket.AF_UNIX) as new:
+                bind_listener(new, path, None)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(path))
+                    with new.accept()[0]:
+                        pass
+            path.unlink()
+            path.write_text("keep")
+            with socket.socket(socket.AF_UNIX) as other, self.assertRaises(PermissionError):
+                bind_listener(other, path, None)
+            self.assertEqual(path.read_text(), "keep")
+
     def test_bad_bridge_configuration_does_not_close_warm_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,6 +124,45 @@ class FinanceWorkerTests(unittest.TestCase):
                 self.assertEqual(browser.sent_requests[0].attachment_names,("p001.jpg",))
             finally:
                 worker.shutdown()
+
+    def test_finance_without_news_still_requires_swift_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            permit = root/"permit"
+            marker = uuid4()
+            permit.write_text(str(marker))
+            permit.chmod(0o600)
+            lock = root/"heavy.lock"
+            lock.touch()
+            worker = Worker(ReusableBrowser(root), idle_seconds=None, heavy_gate=Gate(lock,test=True))
+            self.addCleanup(worker.shutdown)
+            until(lambda:worker.health().get("browserWarm"))
+            worker.marker = marker
+            env = {
+                "TMPDIR":str(root), "FINBRIDGE_ENABLED":"true", "FINBRIDGE_NEWS_ENABLED":"false",
+                "FINBRIDGE_NEWS_SOCKET":str(root/"news.sock"), "FINBRIDGE_TURNS":"true",
+                "FINBRIDGE_UID":str(os.geteuid()+1), "FINBRIDGE_GID":str(os.getegid()),
+                "FINBRIDGE_PRIVATE_MOUNT":str(root), "FINBRIDGE_PERMIT_FILE":str(permit),
+                "FINBRIDGE_SOCKET":str(root/"finance.sock"),
+            }
+            with patch.dict(os.environ,env), patch.object(Path,"is_mount",return_value=True), \
+                    patch("fin_worker.finance_attachment_root",return_value=root/"ram"), \
+                    patch("fin_bridge.validate_path"):
+                with patch.dict(os.environ,{"FINBRIDGE_TURNS":"false"}), self.assertRaises(ValueError):
+                    Integration(worker,parse_request)
+                bridge = Integration(worker,parse_request)
+                try:
+                    self.assertEqual(bridge.dispatcher.health()["status"],"ready")
+                    self.assertIsNone(bridge.news_server)
+                    self.assertTrue((root/"finance.sock").is_socket())
+                    request = Request(uuid4(),uuid4(),None,None,None,"sample")
+                    self.assertFalse(bridge.allows(request,"send",None))
+                    ticket = bridge.turns.acquire("swift",str(request.id))
+                    self.assertTrue(bridge.allows(request,"send",ticket.token))
+                    self.assertIsNone(bridge.turns.acquire("finance",str(uuid4())))
+                finally:
+                    bridge.close()
+                self.assertFalse((root/"finance.sock").exists())
 
     def test_isolated_news_requests_and_competing_turns(self):
         from fin_bridge import Turns, validate
