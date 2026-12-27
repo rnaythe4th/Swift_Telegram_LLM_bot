@@ -122,7 +122,7 @@ actor UpdateIntake {
             if handled == nil { await deliver(update) }
             retry = handled == false
             for id in update.album_update_ids ?? [update.update_id] {
-                if !retry { deduplicator.insert(id) }
+                if !retry { _ = deduplicator.insert(id) }
                 if let receipt = receipts.removeValue(forKey: id) {
                     receipt.reply.yield(!retry)
                     receipt.reply.finish()
