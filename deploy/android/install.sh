@@ -108,6 +108,7 @@ done
 
 ln -s "releases/$release_id" "$root/current"
 trap - EXIT
+sh "$scripts/split-web.sh" --prepare-only
 printf 'Prepared %s at %s. Both services are initially down.\n' "$release_id" "$root"
 if [ "$browser_only" = true ]; then
     printf '%s\n' 'Install the static Swift binary into current/bin/LLM_chat_bot before starting the bot service.'

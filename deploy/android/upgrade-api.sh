@@ -3,7 +3,7 @@
 # other applications are not restarted or overwritten.
 set -eu
 umask 077
-root=/opt/llmchat
+root=/opt/ai-web
 service=$root/service/web
 if [ "$(id -u)" -ne 0 ] || [ "$#" -ne 2 ]; then
     echo 'Usage (root on Alpine): upgrade-api.sh STAGED_DIRECTORY RELEASE_ID' >&2
@@ -19,7 +19,7 @@ case "$id" in *[!a-zA-Z0-9-]*|'') echo 'Invalid release ID' >&2; exit 2;; esac
 old_link=$(readlink "$root/current")
 old=$(realpath "$root/current")
 case "$old" in "$root"/releases/*) ;; *) echo 'Invalid previous release' >&2; exit 2;; esac
-[ -d "$old/.venv" ] && [ -x "$old/bin/LLM_chat_bot" ] || exit 2
+[ -d "$old/.venv" ] || exit 2
 [ -f "$root/runtime.py" ] && [ -d "$root/service/web" ] || exit 2
 new=$root/releases/$id
 [ ! -e "$new" ] && [ ! -L "$new" ] || { echo 'Release already exists' >&2; exit 2; }
@@ -27,8 +27,6 @@ mkdir -m 0750 "$new"
 chown root:llmchat "$new"
 # Keep a forensic copy of the previous runtime in this distinct new release.
 cp -p "$root/runtime.py" "$new/runtime.py.previous"
-cp -a "$old/bin" "$new/bin"
-if [ -d "$old/lib" ]; then cp -a "$old/lib" "$new/lib"; fi
 ln -s "$old/.venv" "$new/.venv"
 cp -a "$stage/deepseek-web" "$new/deepseek-web"
 cp -a "$stage/free-deepseek-api" "$new/free-deepseek-api"
@@ -42,11 +40,10 @@ python3.12 -m py_compile "$new/deepseek-web/worker.py" "$new/deepseek-web/api_ba
 # py_compile may create private __pycache__ directories under the restrictive umask.
 find "$new/deepseek-web" "$new/free-deepseek-api" -type d -exec chmod 0750 {} +
 find "$new/deepseek-web" "$new/free-deepseek-api" -type f -exec chmod 0640 {} +
-# Live switching only touches the llmchat/web service. Bot and milby remain up.
+# Live switching only touches the ai-web service. Bot and milby remain up.
 # runuser inherits cwd; llmchat must not inherit root's private SSH home.
 cd "$root"
 /sbin/runuser -u llmchat -- test -x "$new/.venv/bin/python"
-/sbin/runuser -u llmchat -- test -x "$new/bin/LLM_chat_bot"
 /sbin/runuser -u llmchat -- test -r "$new/deepseek-web/worker.py"
 /sbin/runuser -u llmchat -- test -r "$new/free-deepseek-api/server.js"
 next_link="$root/.current-api-next-$id"
@@ -123,4 +120,4 @@ then
 fi
 rollback_needed=0
 trap - 0 HUP INT TERM
-printf 'Upgraded llmchat web service to %s; previous release %s\n' "$id" "$old_link"
+printf 'Upgraded ai-web service to %s; previous release %s\n' "$id" "$old_link"

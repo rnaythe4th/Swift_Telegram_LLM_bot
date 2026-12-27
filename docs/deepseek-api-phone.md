@@ -40,7 +40,7 @@ DeepSeek Web API
 ### Процессы и управление
 
 - `/opt/llmchat/service/bot` — отдельная runit-служба Swift-приложения и Telegram polling.
-- `/opt/llmchat/service/web` — runit-служба, запускающая `/opt/llmchat/runtime.py web`.
+- `/opt/ai-web/service/web` — runit-служба, запускающая `/opt/ai-web/runtime.py web`.
 - `runtime.py web` запускает и контролирует два дочерних процесса: Python worker и Node.js FreeDeepseekAPI. Если один из процессов завершается, web-служба считается неисправной и перезапускается runit.
 - Milby работает в отдельных runit-службах и не зависит от переключения DeepSeek API.
 
@@ -162,10 +162,10 @@ scp -P 2222 \
 
 ```sh
 # Активный релиз
-readlink /opt/llmchat/current
+readlink /opt/ai-web/current
 
 # Основные службы
-sv status /opt/llmchat/service/web
+sv status /opt/ai-web/service/web
 sv status /opt/llmchat/service/bot
 sv status /opt/milby/service/bot
 sv status /opt/milby/service/updater
@@ -186,7 +186,7 @@ Maintenance health/status запускается от пользователя `
 
 ```sh
 cd /opt/llmchat
-/sbin/runuser -u llmchat -- /opt/llmchat/current/.venv/bin/python -B /opt/llmchat/runtime.py maintenance status
+/sbin/runuser -u llmchat -- /opt/ai-web/current/.venv/bin/python -B /opt/ai-web/runtime.py maintenance status
 ```
 
 ## 6. Ручной вход через VNC
@@ -197,7 +197,7 @@ VNC доступен только на loopback телефона, порт `1594
 
    ```sh
    cd /opt/llmchat
-   /sbin/runuser -u llmchat -- /opt/llmchat/current/.venv/bin/python -B /opt/llmchat/runtime.py maintenance start --seconds 600
+   /sbin/runuser -u llmchat -- /opt/ai-web/current/.venv/bin/python -B /opt/ai-web/runtime.py maintenance start --seconds 600
    ```
 
    Команда выведет одноразовый VNC-пароль. Сессия ограничена 600 секундами; worker остаётся на maintenance до успешного `finish`.
@@ -228,14 +228,14 @@ VNC доступен только на loopback телефона, порт `1594
 
    ```sh
    cd /opt/llmchat
-   /sbin/runuser -u llmchat -- /opt/llmchat/current/.venv/bin/python -B /opt/llmchat/runtime.py maintenance finish
+   /sbin/runuser -u llmchat -- /opt/ai-web/current/.venv/bin/python -B /opt/ai-web/runtime.py maintenance finish
    ```
 
    Если был сменён DeepSeek-аккаунт, используйте `maintenance finish --account-changed`. Команда проверит вход, обновит auth-файл и вернёт worker в состояние ready. Не завершайте обслуживание, пока status не станет ready.
 
 ## 7. Сборка и обновление
 
-Для развёртывания этой конфигурации требуется явный выбор `DEEPSEEK_WEB_BACKEND=api` в `/opt/llmchat/.env`. В браузерном режиме локальный Node API не запускается.
+Для развёртывания этой конфигурации требуется явный выбор `DEEPSEEK_WEB_BACKEND=api` в `/opt/ai-web/.env`. В браузерном режиме локальный Node API не запускается.
 
 Зависимость FreeDeepseekAPI хранится как Git submodule в `FreeDeepseekAPI`. Ветка `llm-chat-bot` в форке содержит тесты проекта поверх upstream. После клонирования проекта:
 
@@ -259,12 +259,11 @@ sh /tmp/upgrade-api.sh /tmp/llmchat-deepseek-api-stage RELEASE_ID
 
 Используйте новый уникальный `RELEASE_ID`. Upgrade-скрипт:
 - создаёт отдельный каталог релиза;
-- переносит Swift binary и libraries из текущего релиза;
 - повторно использует его Python virtualenv через symlink;
 - устанавливает Python worker, API adapter, Node API и runtime;
 - проверяет Python/Node syntax и доступ пользователя `llmchat` к файлам;
-- атомарно переключает `/opt/llmchat/current`;
-- перезапускает только `/opt/llmchat/service/web`;
+- атомарно переключает `/opt/ai-web/current`;
+- перезапускает только `/opt/ai-web/service/web`;
 - проверяет health обоих локальных API и при ошибке запуска восстанавливает предыдущий runtime/release.
 
 Не удаляйте предыдущие каталоги релизов: новый релиз использует их virtualenv. Telegram bot и Milby не требуют перезапуска при обновлении только web/API слоя.
@@ -291,7 +290,7 @@ git -C FreeDeepseekAPI diff --check
 Проверка по SSH 24 ноября 2026 года подтвердила:
 
 - `current -> releases/deepseek-api-20261124-02`;
-- службы `/opt/llmchat/service/web` и `/opt/llmchat/service/bot` находятся в состоянии run;
+- службы `/opt/ai-web/service/web` и `/opt/llmchat/service/bot` находятся в состоянии run;
 - службы `/opt/milby/service/bot` и `/opt/milby/service/updater` находятся в состоянии run;
 - listeners доступны только на `127.0.0.1:9655` и `127.0.0.1:8766`;
 - maintenance status сообщает `DeepSeek Web worker: ready`;

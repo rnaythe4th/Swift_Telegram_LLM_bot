@@ -1,8 +1,8 @@
 # Xiaomi Mi 5s с Alpine 3.23
 
-`llmchat` состоит из двух служб runit. Swift читает Telegram через long polling, а DeepSeek Web использует Firefox и отдельный профиль. Swift, HTTP worker и временный VNC используют локальные порты `18080`, `8766` и `15944` соответственно. Профиль хранится в `/opt/llmchat/data/firefox-profile`.
+`llmchat` и `ai-web` имеют отдельные супервизоры runit, конфигурации и ссылки на выпуски. Swift читает Telegram через long polling, а DeepSeek Web использует Firefox и отдельный профиль. Swift, HTTP worker и временный VNC используют локальные порты `18080`, `8766` и `15944` соответственно. Профиль хранится в `/opt/llmchat/data/firefox-profile`.
 
-По умолчанию служба открывает DeepSeek в Firefox при запуске и держит окно открытым между запросами. При переходе с локального API задайте `DEEPSEEK_WEB_BACKEND=browser` и `DEEPSEEK_WEB_IDLE_SECONDS=never` в `/opt/llmchat/.env`. Служба использует существующий профиль Firefox. Чтобы ограничить время простоя, задайте `DEEPSEEK_WEB_IDLE_SECONDS` в секундах.
+По умолчанию служба открывает DeepSeek в Firefox при запуске и держит окно открытым между запросами. При переходе с локального API задайте `DEEPSEEK_WEB_BACKEND=browser` и `DEEPSEEK_WEB_IDLE_SECONDS=never` в `/opt/ai-web/.env`. Служба использует существующий профиль Firefox. Чтобы ограничить время простоя, задайте `DEEPSEEK_WEB_IDLE_SECONDS` в секундах.
 
 До установки сверить статусы всех работающих ботов, свободные порты, память и место на диске. Из прежнего `.env` нужны `TG_BOT_TOKEN` и `DATABASE_URL` с сессионным подключением к PostgreSQL, а также `STATE_ENCRYPTION_KEY`, если он использовался раньше. Перенести `ROUTER_API_KEY` для OpenRouter и Yandex и `DEEPSEEK_API_KEY` для DeepSeek API, чтобы сохранить доступ к этим сервисам. Добавить новый `DEEPSEEK_WEB_WORKER_TOKEN` со значением из `openssl rand -hex 32`. Скопировать файл по SSH с правами `0600`. Если предыдущий экземпляр этого же Telegram-бота активен, остановить его перед включением polling на телефоне.
 
@@ -20,17 +20,18 @@
 
 ## Установка
 
-На Mac запустить `sh deploy/android/build.sh /tmp/llmchat-stage`. Сборка подготовит Linux aarch64 бинарник `bin/LLM_chat_bot`, его приватный glibc-рантайм в `lib/` и каталог `deepseek-web/`. Версия статического SDK использует инструкцию ARMv8.1, которой нет у процессора этого телефона. Приватный загрузчик работает из каталога релиза вместе с его библиотеками. В staging-каталог скопировать скрипты `deploy/android/{install.sh,llmchat.init,runtime.py,signal-group.sh}`, сохранив путь `deploy/android/`. При наличии подготовленных wheels положить их в `wheels/`.
+На Mac запустить `sh deploy/android/build.sh /tmp/llmchat-stage`. Сборка подготовит Linux aarch64 бинарник `bin/LLM_chat_bot`, его приватный glibc-рантайм в `lib/` и каталог `deepseek-web/`. Версия статического SDK использует инструкцию ARMv8.1, которой нет у процессора этого телефона. Приватный загрузчик работает из каталога релиза вместе с его библиотеками. В staging-каталог скопировать скрипты `deploy/android/{install.sh,llmchat.init,ai-web.init,split-web.sh,runtime.py,signal-group.sh}`, сохранив путь `deploy/android/`. При наличии подготовленных wheels положить их в `wheels/`.
 
 На телефоне нужны `python3.12`, runit, `runuser`, `start-stop-daemon`, Bash и пакеты `firefox-esr geckodriver xvfb x11vnc xauth xdpyinfo font-liberation`. Перед установкой недостающих пакетов посмотреть план `apk add --simulate`. Для первой установки выполнить в Alpine от root:
 
 ```sh
 sh /tmp/STAGE/deploy/android/install.sh /tmp/STAGE RELEASE_ID /tmp/phone.env
+/etc/init.d/ai-web start
 /etc/init.d/llmchat start
 cd /opt/llmchat
-runuser -u llmchat -- sv status /opt/llmchat/service/bot /opt/llmchat/service/web
-rm /opt/llmchat/service/web/down
-runuser -u llmchat -- sv -w 45 up /opt/llmchat/service/web
+runuser -u llmchat -- sv status /opt/llmchat/service/bot /opt/ai-web/service/web
+rm /opt/ai-web/service/web/down
+runuser -u llmchat -- sv -w 45 up /opt/ai-web/service/web
 ```
 
 `RELEASE_ID` принимает полный Git SHA или `local-<short-sha>-<UTC timestamp>` для локального рабочего дерева. Пока компилируется Swift, установщик с `--browser-only` позволяет запустить один Web worker. Перед включением Swift перенести `bin/LLM_chat_bot` и `lib/` в `/opt/llmchat/current/`. Владелец файлов `root:llmchat`, права каталогов, бинарника и `lib/ld-linux-aarch64.so.1` — `0750`, остальных библиотек — `0640`.
@@ -45,7 +46,7 @@ runuser -u llmchat -- sv -w 45 up /opt/llmchat/service/web
 
 ```sh
 cd /opt/llmchat
-runuser -u llmchat -- python3.12 -B /opt/llmchat/runtime.py maintenance start
+runuser -u llmchat -- python3.12 -B /opt/ai-web/runtime.py maintenance start
 ```
 
 С Mac открыть SSH-туннель на тот же телефон. К своей рабочей SSH-команде добавить `-N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:15944:127.0.0.1:15944`. Подключиться командой `open vnc://127.0.0.1:15944`, ввести временный пароль из первого терминала и войти в DeepSeek в открытом Firefox.
@@ -54,7 +55,7 @@ runuser -u llmchat -- python3.12 -B /opt/llmchat/runtime.py maintenance start
 
 ```sh
 cd /opt/llmchat
-runuser -u llmchat -- python3.12 -B /opt/llmchat/runtime.py maintenance finish --account-changed
+runuser -u llmchat -- python3.12 -B /opt/ai-web/runtime.py maintenance finish --account-changed
 test -x /opt/llmchat/current/bin/LLM_chat_bot
 rm /opt/llmchat/service/bot/down
 runuser -u llmchat -- sv -w 45 up /opt/llmchat/service/bot
@@ -69,7 +70,7 @@ wget -qO- http://127.0.0.1:18080/ready
 
 ## Управление
 
-Из `/opt/llmchat` выполнять `runuser -u llmchat -- sv status /opt/llmchat/service/bot /opt/llmchat/service/web`. Логи находятся в `/opt/llmchat/log/{bot,web}/current`. Чтобы выключить службу до явного включения, создать её файл `down` от root, затем вызвать `sv -w 45 down` с полным путём службы.
+Из `/opt/llmchat` выполнять `runuser -u llmchat -- sv status /opt/llmchat/service/bot /opt/ai-web/service/web`. Логи находятся в `/opt/llmchat/log/{bot,web}/current`. Чтобы выключить службу до явного включения, создать её файл `down` от root, затем вызвать `sv -w 45 down` с полным путём службы.
 
 Профиль Linux Deploy на этом телефоне уже использует `/etc/bots.d`. Для автозапуска проверить, что имя свободно, и добавить ссылку `/etc/bots.d/40-llmchat` на `/etc/init.d/llmchat`. Запуск нового init-скрипта можно проверить без перезапуска телефона.
 
@@ -79,7 +80,7 @@ wget -qO- http://127.0.0.1:18080/ready
 
 Перед включением моста оператор готовит `/run/bot-resources/heavy.lock` общей группы `botheavy` и закрытый каталог `/run/llmchat-fin` группы `finbridge` по инструкции finbot. После назначения групп перезапустите только нужных supervisors, чтобы фактические группы процессов обновились. Убедитесь, что все участники видят один и тот же inode файла блокировки. Веб-служба удерживает этот файл только во время прогрева, подготовки и генерации. Постоянная блокировка каталога профиля продолжает действовать независимо.
 
-Добавьте в `/opt/llmchat/.env` согласованные значения. Пороги MEM_* сначала измерьте на телефоне. Без этих значений фазы с включённым общим допуском откладываются.
+Добавьте в `/opt/ai-web/.env` согласованные значения. Пороги MEM_* сначала измерьте на телефоне. Без этих значений фазы с включённым общим допуском откладываются.
 
 ```dotenv
 DEEPSEEK_WEB_BACKEND=browser
@@ -101,7 +102,9 @@ FINBRIDGE_PERMIT_FILE=
 
 `FINBRIDGE_UID` и `FINBRIDGE_AINEWS_UID` — числовые UID разных служб, `FINBRIDGE_GID` — GID finbridge. Защищённая точка монтирования `FINBRIDGE_PRIVATE_MOUNT` должна содержать `/opt/llmchat/run/tmp`, принадлежащий llmchat с правами 0700. `FINBRIDGE_PERMIT_FILE` — закрытый файл этого пользователя с маркером письменно разрешённого профиля. При смене аккаунта переутвердите привязку. Токен внутреннего HTTP Swift и профиль Firefox остаются у llmchat.
 
-Установщик в этом репозитории предназначен для первой установки. Для обновления уже действующей службы сохраните текущий SHA, ссылку `current` и существующий `runtime.py`. Сначала подготовьте полный новый выпуск и проверьте зависимости от имени llmchat. Затем в согласованное окно остановите только `bot` и `web` через runit, переключите `current` и `runtime.py`, запустите обе службы и проверьте `/ready` вместе со старой командой Telegram. При сбое восстановите оба предыдущих файла и выключите финансовый мост. Данные и профиль находятся вне выпусков.
+Установщик предназначен для первой установки. Для существующей установки `split-web.sh` переносит веб-обработчик в `/opt/ai-web`, сохраняя физическое расположение профиля, защищённого временного каталога и UID llmchat для совместимости клиентов. Профиль не копируется. Скрипт выполняется в согласованное окно обслуживания; существующая веб-служба перед переносом останавливается. `/etc/bots.d/38-ai-web` запускает отдельный супервизор, `/etc/bots.d/40-llmchat` управляет только Swift. Веб-служба использует `/opt/ai-web/current`, собственный Python runtime и `.env` с параметрами worker; Telegram и PostgreSQL остаются в конфигурации Swift. Совместимые HTTP и Unix-сокеты сохраняются.
+
+Выпуски обновляются независимо. Для Swift подготовьте бинарник, переключите `/opt/llmchat/current` и перезапустите только `/etc/init.d/llmchat`. Для веб-службы подготовьте Python-зависимости в новом выпуске `/opt/ai-web/releases`, переключите `/opt/ai-web/current` в согласованное окно и перезапустите `/etc/init.d/ai-web`. Для отката восстановите предыдущую ссылку соответствующей службы. Проверяйте `/ready` Swift и health веб-службы; авторизация браузера сохраняется в прежнем профиле.
 
 Перед включением FINBRIDGE_ENABLED сверяйте совместимую версию Swift, режим и готовность браузера. При отключённых новостях задайте `FINBRIDGE_NEWS_ENABLED=false` и `FINBRIDGE_TURNS=true`: Swift и Finbot используют общую очередь, сокет новостей и проверка heartbeat отключены. При включённых новостях требуется свежая отметка участия ainews. Подтвердите допустимость автоматизированного режима DeepSeek для аккаунта. Пройдите испытание с искусственным чеком и пробным копированием. Для возврата к автономному llmchat отключите мост и очередь совместного допуска. Сохраните два параметра постоянного сеанса.
 

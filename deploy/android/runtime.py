@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 
 ROOT = Path("/opt/llmchat")
+WEB_ROOT = Path("/opt/ai-web")
 WORKER_RUNTIME = ROOT / "run/worker"
 ENV_KEY = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
 WORKER_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -201,15 +202,20 @@ def main():
     if os.getuid() == 0:
         raise ValueError("Run as llmchat with runuser")
 
-    values = read_environment(ROOT / ".env")
-    check_environment(values)
+    is_bot = args[0] == "bot"
+    service_root = ROOT if is_bot else WEB_ROOT
+    values = read_environment(service_root / ".env")
+    if is_bot:
+        check_environment(values)
+    elif not WORKER_TOKEN.fullmatch(values.get("DEEPSEEK_WEB_WORKER_TOKEN", "")):
+        raise ValueError("Invalid DEEPSEEK_WEB_WORKER_TOKEN")
     env = process_environment(values)
-    release = (ROOT / "current").resolve(strict=True)
+    release = (service_root / "current").resolve(strict=True)
     has_api = (release / "free-deepseek-api/server.js").is_file()
     mode = values.get("DEEPSEEK_WEB_BACKEND", "browser")
     if mode not in ("api", "browser"):
         raise ValueError("DEEPSEEK_WEB_BACKEND must be api or browser")
-    if mode == "api" and not has_api:
+    if not is_bot and mode == "api" and not has_api:
         raise ValueError("API backend selected but FreeDeepseekAPI is not deployed")
     env["DEEPSEEK_WEB_BACKEND"] = mode
     env.setdefault("DEEPSEEK_WEB_IDLE_SECONDS", "never" if mode == "browser" else "60")
