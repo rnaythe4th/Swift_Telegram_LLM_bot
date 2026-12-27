@@ -441,7 +441,7 @@ class Browser:
         options.accept_insecure_certs = False
         options.page_load_strategy = "eager"
         options.set_preference("intl.accept_languages", "en-US,en")
-        if os.getenv("FINBRIDGE_ENABLED")=="true":
+        if os.getenv("FINBRIDGE_ENABLED") == "true" or os.getenv("AI_WEB_CLIENTS"):
             options.set_preference("browser.cache.disk.enable", False)
             options.set_preference("browser.cache.offline.enable", False)
             # On the phone, audio decoding can terminate Firefox's utility
@@ -457,9 +457,11 @@ class Browser:
         driver = None
         try:
             service.start()
-            client = ClientConfig(remote_server_addr=service.service_url, timeout=12,
+            # A cold Firefox launch can take longer than a normal WebDriver command.
+            client = ClientConfig(remote_server_addr=service.service_url, timeout=60,
                                   proxy=Proxy(raw={"proxyType": ProxyType.DIRECT}))
             driver = webdriver.Remote(command_executor=service.service_url, options=options, client_config=client)
+            client.timeout = 12
             driver.set_page_load_timeout(5)
             driver.set_script_timeout(8)
             self.session = driver, service
@@ -496,6 +498,9 @@ class Browser:
                             except ProcessLookupError:
                                 pass
                         process.wait(timeout=2)
+                        for pipe in (process.stdin, process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
         finally:
             if guard:
                 guard.__exit__(None, None, None)
@@ -510,10 +515,14 @@ class Browser:
     def _identity(self, driver, *, check_alerts=True):
         here = urlsplit(driver.current_url)
         if here.scheme != self.scheme or here.netloc != self.origin:
+            if here.scheme == "https" and here.hostname == "challenges.cloudflare.com":
+                raise BrowserFailure("loginRequired", reason="captchaRequired")
             if here.hostname and here.hostname.endswith(".deepseek.com"):
                 raise BrowserFailure("loginRequired")
             raise BrowserFailure("unknownUI")
-        if self._visible(driver, 'iframe[src*="captcha" i], iframe[src*="challenges.cloudflare.com"]'):
+        if re.search(r"/(captcha|challenge)(/|$)", here.path, re.I) or self._visible(
+            driver, 'iframe[src*="captcha" i], iframe[src*="challenges.cloudflare.com"]',
+        ):
             raise BrowserFailure("loginRequired", reason="captchaRequired")
         if re.search(r"/(sign[-_]?in|sign[-_]?up|log[-_]?in|verify)(/|$)", here.path, re.I) or self._visible(
             driver, 'input[type="password"]',
@@ -656,8 +665,7 @@ class Browser:
             return self._prepare(request, stop)
 
     def _prepare(self, request, stop):
-        deadline = time.monotonic() + self.prepare_seconds
-        driver, (_, known) = self._load_view(request.remote_id, request.tail, stop, deadline)
+        driver, (_, known), deadline = self._load_view(request.remote_id, request.tail, stop)
         deep_think = self.deepthink if request.deep_think is None else request.deep_think
         self._set_toggle(driver, DEEPTHINK, deep_think, stop, deadline)
         self._set_toggle(driver, SEARCH, request.search_enabled, stop, deadline)
@@ -669,12 +677,13 @@ class Browser:
             raise BrowserFailure("unknownUI")
         return Prepared(request.remote_id, request.tail, len(turns), tuple(turns))
 
-    def _load_view(self, remote_id, tail, stop, deadline):
+    def _load_view(self, remote_id, tail, stop):
         from selenium.common.exceptions import StaleElementReferenceException
 
         if stop.is_set():
             raise BrowserFailure("cancelled")
         driver = self._open()
+        deadline = time.monotonic() + self.prepare_seconds
 
         def view():
             return self._view_for(driver, remote_id, tail, stop, deadline)
@@ -682,17 +691,18 @@ class Browser:
         if driver.current_url == self._chat_url(remote_id):
             try:
                 if (loaded := view()) is not None:
-                    return driver, loaded
+                    return driver, loaded, deadline
             except StaleElementReferenceException:
                 pass
             except BrowserFailure as error:
                 if error.status != "unknownUI":
                     raise
         self._navigate(driver, remote_id)
-        return driver, self._wait(stop, deadline, view, "chatUnavailable" if remote_id else "unknownUI")
+        loaded = self._wait(stop, deadline, view, "chatUnavailable" if remote_id else "unknownUI")
+        return driver, loaded, deadline
 
     def verify(self, stop):
-        self._load_view(None, None, stop, time.monotonic() + self.prepare_seconds)
+        self._load_view(None, None, stop)
 
     @staticmethod
     def _can_send(control):
@@ -931,8 +941,10 @@ class Browser:
             raise BrowserFailure("uncertain")
         count = int(TAIL.fullmatch(request.tail)[1]) * 2 if request.tail else 0
         prepared = Prepared(request.remote_id, request.tail, count)
-        deadline = time.monotonic() + min(self.prepare_seconds, 12)
+        if stop.is_set():
+            raise BrowserFailure("cancelled")
         driver = self._open()
+        deadline = time.monotonic() + min(self.prepare_seconds, 12)
         self._navigate(driver, request.remote_id)
         known = ()
 

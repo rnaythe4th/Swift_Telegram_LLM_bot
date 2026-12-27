@@ -160,6 +160,7 @@
     input.hidden = true;
     alert('Please sign in');
   }
+  if (mode === 'captcha') add(document.body, 'iframe', {src: 'about:blank#captcha', title: 'Human verification'});
   if (mode === 'unexpected-url') history.replaceState({}, '', '/outside-conversation');
   if (mode === 'draft') input.value = 'Existing draft';
   if (mode === 'old-home') user('Old question');

@@ -250,6 +250,7 @@ class FirefoxTest(unittest.TestCase):
     def test_refusals_and_unknown_ui(self):
         for mode, expected in (
             ("login", "loginRequired"),
+            ("captcha", "loginRequired"),
             ("unknown-dialog", "unavailable"),
             ("unexpected-url", "unknownUI"),
             ("old-home", "unknownUI"),
@@ -271,6 +272,8 @@ class FirefoxTest(unittest.TestCase):
             self.assertFalse(exception.exception.may_have_sent)
             if mode == "quota":
                 self.assertEqual(exception.exception.retry_after, 600)
+            if mode == "captcha":
+                self.assertEqual(exception.exception.reason, "captchaRequired")
 
     def test_conflicting_conversation_and_uncertain_click(self):
         first = self.run_turn(self.request("A"))
