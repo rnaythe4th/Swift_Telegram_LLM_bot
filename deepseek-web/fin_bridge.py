@@ -86,19 +86,23 @@ def is_v4(value):
     return isinstance(value,str) and UUID(value).version==4 and str(UUID(value))==value
 
 
-LOGIN_OPS = {"login_start","login_finish","login_status"}
+LOGIN_OPS = {"warmup","login_start","login_finish","login_status"}
 
 
 def validate(value, *, news=False, generic=False):
     op = value.get("op")
     if type(value.get("v")) is not int or value["v"]!=1 or not isinstance(op,str) or op not in {
-        "health","submit","status","cancel","ack","login_start","login_finish","login_status"
+        "health","submit","status","cancel","ack","warmup","login_start","login_finish","login_status"
     }:
         raise ValueError("operation")
     if op in LOGIN_OPS and (news or generic):
         raise ValueError("operation")
     expected = {"v","op"}
-    if op=="login_start":
+    if op=="warmup":
+        expected.add("enabled")
+        if type(value.get("enabled")) is not bool:
+            raise ValueError("warmup")
+    elif op=="login_start":
         expected.add("seconds")
         if type(value.get("seconds")) is not int or not 60<=value["seconds"]<=900:
             raise ValueError("seconds")
@@ -298,11 +302,12 @@ class Job:
 
 class Dispatcher:
     def __init__(self, turns, health, execute, binding, coordinated, *, clock=time.monotonic, source="finance",
-                 login=None, job_lifetime=RECEIPT_LEASE, renew_on_status=True):
+                 login=None, set_warmup=None, job_lifetime=RECEIPT_LEASE, renew_on_status=True):
         self.source = source
         self.job_lifetime = job_lifetime
         self.renew_on_status = renew_on_status
         self.login = login
+        self.set_warmup = set_warmup
         self.turns,self.health_fn,self.execute = turns,health,execute
         self.binding,self.coordinated,self.clock = binding,coordinated,clock
         self.lock = threading.Condition()
@@ -328,10 +333,11 @@ class Dispatcher:
                 status = "accountChanged"
             elif not coordinated:
                 status = "unavailable"
-            elif status=="ready" and not upstream.get("browserWarm"):
+            elif status=="ready" and upstream.get("warmup",True) and not upstream.get("browserWarm"):
                 status = "warming"
             return {"version":1,"status":status,"photos":bool(upstream.get("supportsAttachments")),
                     **({"visionDeepThink":True} if self.source=="finance" else {}),
+                    **({"warmup":upstream["warmup"]} if "warmup" in upstream else {}),
                     "browserWarm":bool(upstream.get("browserWarm")),"coordinated":coordinated,
                     "generation":self.generation,"provider":"deepseek",
                     "browserRunning":bool(upstream.get("browserRunning")),
@@ -339,6 +345,10 @@ class Dispatcher:
 
     def handle(self,header,blocks):
         op = header["op"]
+        if op=="warmup":
+            if self.set_warmup is None:
+                return {"version":1,"status":"unavailable"}
+            return self.set_warmup(header["enabled"])
         if op in LOGIN_OPS:
             if self.login is None:
                 return {"version":1,"status":"unavailable"}

@@ -95,7 +95,7 @@ class Integration:
             self.login = Maintenance()
             self.dispatcher = Dispatcher(self.turns,worker.health,partial(self.execute, delete_chat=True),
                                          self.binding,self.coordinated,
-                                         login=self.login)
+                                         login=self.login, set_warmup=worker.set_warmup)
             try:
                 self.server = Server(os.getenv("FINBRIDGE_SOCKET","/run/llmchat-fin/bridge.sock"),
                                      self.fin_uid,self.dispatcher,gid=self.socket_group)
@@ -160,7 +160,7 @@ class Integration:
 
     def idle(self):
         health = self.worker.health()
-        return health["status"]=="ready" and (self.worker.idle_seconds is not None or health.get("browserWarm"))
+        return health["status"]=="ready" and (self.worker.idle_seconds is not None or health.get("browserWarm") or health.get("warmup") is False)
 
     def binding(self):
         if not self.enabled or self.worker.marker!=self.permit:

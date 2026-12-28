@@ -42,6 +42,52 @@ def until(ready):
 
 
 class FinanceWorkerTests(unittest.TestCase):
+    def test_on_demand_restarts_after_cleanup_and_persists(self):
+        from dataclasses import replace
+        from fin_bridge import validate
+        header = dict(v=1, op="warmup", enabled=False)
+        validate(header)
+        for kwargs in (dict(generic=True), dict(news=True)):
+            with self.assertRaises(ValueError):
+                validate(header, **kwargs)
+        with self.assertRaises(ValueError):
+            validate(dict(header, enabled=0))
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = ReusableBrowser(Path(tmp))
+            worker = Worker(browser, idle_seconds=None)
+            try:
+                until(lambda: worker.health()["browserWarm"])
+                worker.set_warmup(False)
+                until(lambda: browser.session is None)
+            finally:
+                worker.shutdown()
+            worker = Worker(browser, idle_seconds=None)
+            try:
+                self.assertFalse(worker.health()["warmup"])
+                req = replace(Request(uuid4(),uuid4(),None,None,None,"test"),source="stateless",delete_chat=True)
+                self.assertEqual(worker.perform(req, "prepare")["status"], "prepared")
+                self.assertIsNotNone(browser.session)
+                browser.release.set()
+                with patch.object(browser,"delete_chat",create=True) as delete, patch("worker.random.uniform", return_value=0):
+                    self.assertEqual(worker.perform(req, "send")["status"], "completed")
+                    until(lambda: browser.session is None)
+                    delete.assert_called_once()
+                self.assertEqual(browser.starts,2)
+                worker.set_warmup(True)
+                until(lambda: worker.health()["browserWarm"])
+                self.assertEqual(browser.starts,3)
+                worker.begin_maintenance()
+                browser.reject_login = True
+                self.assertEqual(worker.end_maintenance(verify=True,account_changed=False,abort=False)["status"],"loginRequired")
+                self.assertEqual(worker.health()["status"],"loginRequired")
+                worker.set_warmup(False)
+                until(lambda: browser.session is None)
+                worker.set_warmup(True)
+                until(lambda: browser.session is not None)
+                self.assertEqual(worker.health()["status"],"loginRequired")
+            finally:
+                worker.shutdown()
+
     def test_persistent_run_socket_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"bridge.sock"

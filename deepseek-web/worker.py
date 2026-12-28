@@ -173,6 +173,8 @@ class Worker:
         self.chat_cleanup = {}
         self.prepared_ttl = prepared_ttl
         self.idle_seconds = idle_seconds
+        self.mode_path = Path(browser.profile) / ".on-demand"
+        self.on_demand = idle_seconds is None and self.mode_path.exists()
         self.last_activity = time.monotonic()
         self.warm_stop = None
         self.warm_retry_at = 0
@@ -180,6 +182,22 @@ class Worker:
         self.shutting_down = False
         self.sweeper = threading.Thread(target=self._sweep, name="browser-lifecycle", daemon=True)
         self.sweeper.start()
+
+    def set_warmup(self, enabled):
+        # Only the finance control socket can change this policy. The sweeper
+        # owns shutdown so a change never interrupts a login, turn or cleanup.
+        with self.lock:
+            if type(enabled) is not bool or self.idle_seconds is not None or self.shutting_down:
+                return {"version":1,"status":"unavailable"}
+            if enabled:
+                self.mode_path.unlink(missing_ok=True)
+                sync_directory(self.mode_path.parent)
+                self.warm_retry_at = 0
+            else:
+                write_state(self.mode_path, "1")
+            self.on_demand = not enabled
+            self.lock.notify_all()
+            return {"version":1,"status":"ready","warmup":enabled}
 
     def health(self):
         upstream_status = self.browser.ready() if getattr(self.browser, "is_api", False) else "ready"
@@ -198,6 +216,7 @@ class Worker:
                         "supportsAttachments": getattr(self.browser, "supports_attachments", False),
                         "provider": "deepseek"}
             if self.idle_seconds is None:
+                response["warmup"] = not self.on_demand
                 response["browserRunning"] = self.browser.session is not None
                 response["browserWarm"] = (status == "ready" and response["browserRunning"])
             if self.marker:
@@ -237,21 +256,27 @@ class Worker:
                     self.results.pop(key, None)
                 if self.active and self.active.phase == "prepared" and self.active.deadline <= now:
                     self._release_prepared("cancelled")
-                if self.active or self.browser_housekeeping or self.gate:
+                if self.active or self.browser_housekeeping or self.gate == "maintenance":
                     self.lock.wait(0.5)
                     continue
                 chat = None
-                if self.browser.session is not None:
+                if not self.gate and self.browser.session is not None:
                     chat = next((key for key, (_, due, _) in self.chat_cleanup.items() if due <= now), None)
                 if chat is not None:
                     marker, _, retry = self.chat_cleanup.pop(chat)
                     warm_stop = None
                     self.browser_housekeeping = True
+                elif self.on_demand and self.browser.session is not None and (self.gate or not self.chat_cleanup):
+                    warm_stop = None
+                    self.browser_housekeeping = True
+                elif self.gate and (self.browser.session is not None or self.diagnostic=="captchaRequired"):
+                    self.lock.wait(0.5)
+                    continue
                 elif (getattr(self.browser, "is_api", False)
                         and now >= self.browser.next_refresh and now >= self.warm_retry_at):
                     warm_stop = self.warm_stop = threading.Event()
                     self.browser.next_refresh = now + self.browser.refresh_seconds
-                elif self.idle_seconds is None and self.browser.session is None and now >= self.warm_retry_at:
+                elif not self.on_demand and self.idle_seconds is None and self.browser.session is None and now >= self.warm_retry_at:
                     warm_stop = self.warm_stop = threading.Event()
                 elif (self.idle_seconds is not None and self.browser.session is not None
                         and now - self.last_activity >= self.idle_seconds):
@@ -368,7 +393,7 @@ class Worker:
             if request.account_marker != self.marker:
                 return reply(request, "notAccepted")
             if request.source == "stateless" and action == "prepare" and (
-                self.idle_seconds is not None or self.browser.session is None or self.warm_stop is not None
+                self.idle_seconds is not None or (self.browser.session is None and not self.on_demand) or self.warm_stop is not None
             ):
                 return reply(request, "busy")
             if self.warm_stop is not None and action in {"prepare", "reconcile"}:
@@ -618,13 +643,20 @@ class Worker:
             status = error.status
             with self.lock:
                 self.diagnostic = error.reason or status
+                if status == "loginRequired" and self.idle_seconds is None and revision == self.gate_revision:
+                    try:
+                        write_state(self.gate_path, self.diagnostic)
+                        self.gate = "loginRequired"
+                    except OSError:
+                        LOG.error("could not persist browser authentication pause")
+                        status = "maintenance"
         except BlockingIOError:
             status = "busy"
         except Exception as error:
             LOG.warning("browser authorization verification failed (%s)", type(error).__name__)
             status = "unavailable"
         finally:
-            if status != "ready" or self.idle_seconds is not None:
+            if status not in {"ready","loginRequired"} or self.idle_seconds is not None or self.on_demand:
                 self._close()
             with self.lock:
                 self.browser_housekeeping = False
