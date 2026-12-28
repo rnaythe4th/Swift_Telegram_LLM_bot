@@ -594,7 +594,7 @@ class Browser:
 
         click(f'a[href="{CHAT_PATH}{remote_id}"] [role="button"]')
         click(".ds-dropdown-menu-option--error", "Delete")
-        click(".ds-modal-content__footer .ds-button--error", "Delete")
+        click(".ds-modal-content__footer .ds-button--error", "Delete chat")
         self._wait(stop, time.monotonic() + 6,
                    lambda: True if self._identity(driver, check_alerts=False) is None else None, "unknownUI")
 
