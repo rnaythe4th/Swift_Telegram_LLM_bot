@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from browser import Answer, BrowserFailure, Prepared, locked_profile
@@ -99,6 +100,38 @@ class WorkerTest(unittest.TestCase):
         changed = replace(self.request, prompt="changed")
         self.assertEqual(self.worker.perform(changed, "send")["status"], "notAccepted")
         self.assertTrue(self.browser.closed.wait(2))
+
+    def test_only_finance_chats_are_deleted_after_the_response(self):
+        self.worker.shutdown()
+        self.browser.closed.clear()
+        worker = Worker(self.browser, idle_seconds=None)
+        self.addCleanup(worker.shutdown)
+        self.assertTrue(self.browser.verifying.wait(2))
+        self.browser.release.set()
+        deleted = threading.Event()
+        with patch.object(self.browser, "verify"), patch.object(
+            self.browser, "delete_chat", create=True, side_effect=lambda _: deleted.set()
+        ) as delete, patch("worker.random.uniform", return_value=30) as delay:
+            self.assertEqual(worker.perform(self.request, "prepare")["status"], "prepared")
+            self.assertEqual(worker.perform(self.request, "send")["status"], "completed")
+            delay.assert_not_called()
+            delete.assert_not_called()
+
+            finance = replace(self.request, id=uuid4(), source="stateless", delete_chat=True)
+            self.assertEqual(worker.perform(finance, "prepare")["status"], "prepared")
+            response = worker.perform(finance, "send")
+            self.assertEqual(response["status"], "completed")
+            self.assertEqual(worker.perform(finance, "status"), response)
+            delay.assert_called_once_with(0, 60)
+            delete.assert_not_called()
+
+            with worker.lock:
+                marker, _, retry = worker.chat_cleanup["new-chat"]
+                worker.chat_cleanup["new-chat"] = (marker, time.monotonic(), retry)
+                worker.lock.notify_all()
+            self.assertTrue(deleted.wait(2))
+            delete.assert_called_once_with("new-chat")
+            self.assertFalse(self.browser.closed.is_set())
 
     def test_cancel_holds_browser_until_cleanup(self):
         other = replace(self.request, id=uuid4())

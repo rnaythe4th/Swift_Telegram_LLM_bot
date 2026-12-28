@@ -14,6 +14,7 @@ import re
 import signal
 import stat
 import subprocess
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -565,6 +566,37 @@ class Browser:
             # The composer can be usable while page resources are still loading.
             # The caller still verifies the origin, chat ID and visible page.
             LOG.info("browser navigation timed out; checking the visible page")
+
+    def delete_chat(self, remote_id):
+        if not CHAT_ID.fullmatch(remote_id):
+            raise ValueError("chat ID")
+        driver = self.session[0]
+        self._navigate(driver, remote_id)
+        stop = threading.Event()
+
+        def click(selector, label=None):
+            def ready():
+                if self._identity(driver, check_alerts=False) != remote_id:
+                    return None
+                return driver.execute_script("""
+                    const [path, selector, label] = arguments;
+                    if (location.pathname !== path) return null;
+                    const controls = [...document.querySelectorAll(selector)].filter(element =>
+                        element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden' &&
+                        !element.disabled && element.getAttribute('aria-disabled') !== 'true' &&
+                        (label === null || element.textContent.trim() === label));
+                    if (controls.length !== 1) return null;
+                    controls[0].click();
+                    return true;
+                """, CHAT_PATH + remote_id, selector, label)
+
+            self._wait(stop, time.monotonic() + 6, ready, "unknownUI")
+
+        click(f'a[href="{CHAT_PATH}{remote_id}"] [role="button"]')
+        click(".ds-dropdown-menu-option--error", "Delete")
+        click(".ds-modal-content__footer .ds-button--error", "Delete")
+        self._wait(stop, time.monotonic() + 6,
+                   lambda: True if self._identity(driver, check_alerts=False) is None else None, "unknownUI")
 
     def _read(self, driver):
         return driver.execute_script(READ_TURNS, STOP)

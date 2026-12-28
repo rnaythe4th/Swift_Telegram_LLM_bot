@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import signal
 import socket
@@ -46,11 +47,12 @@ class Request:
     attachment_batch_id: UUID | None = None
     source: str = "swift"
     attachments_in_ram: bool = False
+    delete_chat: bool = False
 
     @property
     def binding(self):
         return (self.account_epoch, self.account_marker, self.remote_id, self.tail,
-                self.deep_think, self.web_search, self.attachment_names, self.source, self.attachments_in_ram)
+                self.deep_think, self.web_search, self.attachment_names, self.source, self.attachments_in_ram, self.delete_chat)
 
     @property
     def search_enabled(self):
@@ -168,12 +170,13 @@ class Worker:
         self.lock = threading.Condition()
         self.active = None
         self.results = OrderedDict()
+        self.chat_cleanup = {}
         self.prepared_ttl = prepared_ttl
         self.idle_seconds = idle_seconds
         self.last_activity = time.monotonic()
         self.warm_stop = None
         self.warm_retry_at = 0
-        self.closing_browser = False
+        self.browser_housekeeping = False
         self.shutting_down = False
         self.sweeper = threading.Thread(target=self._sweep, name="browser-lifecycle", daemon=True)
         self.sweeper.start()
@@ -187,7 +190,7 @@ class Worker:
                 status = self.gate
             elif self.warm_stop is not None:
                 status = "warming"
-            elif self.active or self.closing_browser:
+            elif self.active or self.browser_housekeeping:
                 status = "busy"
             else:
                 status = upstream_status
@@ -234,10 +237,17 @@ class Worker:
                     self.results.pop(key, None)
                 if self.active and self.active.phase == "prepared" and self.active.deadline <= now:
                     self._release_prepared("cancelled")
-                if self.active or self.closing_browser or self.gate:
+                if self.active or self.browser_housekeeping or self.gate:
                     self.lock.wait(0.5)
                     continue
-                if (getattr(self.browser, "is_api", False)
+                chat = None
+                if self.browser.session is not None:
+                    chat = next((key for key, (_, due, _) in self.chat_cleanup.items() if due <= now), None)
+                if chat is not None:
+                    marker, _, retry = self.chat_cleanup.pop(chat)
+                    warm_stop = None
+                    self.browser_housekeeping = True
+                elif (getattr(self.browser, "is_api", False)
                         and now >= self.browser.next_refresh and now >= self.warm_retry_at):
                     warm_stop = self.warm_stop = threading.Event()
                     self.browser.next_refresh = now + self.browser.refresh_seconds
@@ -246,17 +256,35 @@ class Worker:
                 elif (self.idle_seconds is not None and self.browser.session is not None
                         and now - self.last_activity >= self.idle_seconds):
                     warm_stop = None
-                    self.closing_browser = True
+                    self.browser_housekeeping = True
                 else:
                     self.lock.wait(0.5)
                     continue
             if warm_stop is not None:
                 self._warm(warm_stop)
             else:
-                self._close()
+                try:
+                    if chat is None:
+                        self._close()
+                    else:
+                        self._delete_chat(chat, marker, retry)
+                finally:
+                    with self.lock:
+                        self.browser_housekeeping = False
+                        self.lock.notify_all()
+
+    def _delete_chat(self, chat, marker, retry):
+        with self.lock:
+            if marker != self.marker or self.gate or self.shutting_down:
+                return
+        try:
+            self.browser.delete_chat(chat)
+            LOG.info("finance chat cleanup: deleted")
+        except Exception as error:
+            LOG.warning("finance chat cleanup failed (%s)", type(error).__name__)
+            if retry:
                 with self.lock:
-                    self.closing_browser = False
-                    self.lock.notify_all()
+                    self.chat_cleanup[chat] = (marker, time.monotonic() + 10, False)
 
     def _warm(self, stop):
         if self.heavy_gate:
@@ -390,7 +418,7 @@ class Worker:
                 if own and current.phase == "prepared":
                     self._release_prepared("inputTooLong")
                 return reply(request, "inputTooLong")
-            if self.closing_browser:
+            if self.browser_housekeeping:
                 return reply(request, "busy")
 
             if action == "send":
@@ -508,6 +536,10 @@ class Worker:
                 self._pause_for_login(result.get("diagnostic"))
             self._store(request, result)
             self.last_activity = time.monotonic()
+            chat = result.get("remoteChatID")
+            if (request.delete_chat and request.source == "stateless" and request.remote_id is None
+                    and result.get("mayHaveSent") and chat and CHAT_ID.fullmatch(chat)):
+                self.chat_cleanup[chat] = (request.account_marker, self.last_activity + random.uniform(0, 60), True)
             if self.browser.session is None:
                 self.warm_retry_at = self.last_activity + WARM_RETRY_SECONDS
             self.active = None
@@ -532,12 +564,12 @@ class Worker:
                 self.warm_stop.set()
                 self.lock.notify_all()
                 return self._maintenance_reply("busy")
-            if self.closing_browser:
+            if self.browser_housekeeping:
                 return self._maintenance_reply("busy")
-            self.closing_browser = True
+            self.browser_housekeeping = True
         self._close()
         with self.lock:
-            self.closing_browser = False
+            self.browser_housekeeping = False
             self.lock.notify_all()
             return self._maintenance_reply("maintenance")
 
@@ -551,11 +583,11 @@ class Worker:
         with self.lock:
             if not self.gate or self.shutting_down:
                 return self._maintenance_reply("unavailable")
-            if self.active or self.closing_browser or self.warm_stop is not None:
+            if self.active or self.browser_housekeeping or self.warm_stop is not None:
                 return self._maintenance_reply("busy")
             if abort:
                 return self._maintenance_reply("maintenance")
-            self.closing_browser = True
+            self.browser_housekeeping = True
             revision = self.gate_revision
         status = "ready"
         try:
@@ -595,7 +627,7 @@ class Worker:
             if status != "ready" or self.idle_seconds is not None:
                 self._close()
             with self.lock:
-                self.closing_browser = False
+                self.browser_housekeeping = False
                 self.last_activity = time.monotonic()
                 self.lock.notify_all()
         with self.lock:
@@ -613,7 +645,7 @@ class Worker:
                 self.warm_stop.set()
             self.lock.notify_all()
             idle = self.lock.wait_for(
-                lambda: self.active is None and self.warm_stop is None and not self.closing_browser, timeout=28,
+                lambda: self.active is None and self.warm_stop is None and not self.browser_housekeeping, timeout=28,
             )
         if idle:
             self._close()

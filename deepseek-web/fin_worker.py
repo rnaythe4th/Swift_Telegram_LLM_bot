@@ -1,4 +1,5 @@
 """Adapter imported by llmchat's existing worker. No driver is constructed here."""
+from functools import partial
 import json
 import os
 import re
@@ -92,7 +93,8 @@ class Integration:
             self.permit = UUID(permit.read_text().strip())
             from fin_login import Maintenance
             self.login = Maintenance()
-            self.dispatcher = Dispatcher(self.turns,worker.health,self.execute,self.binding,self.coordinated,
+            self.dispatcher = Dispatcher(self.turns,worker.health,partial(self.execute, delete_chat=True),
+                                         self.binding,self.coordinated,
                                          login=self.login)
             try:
                 self.server = Server(os.getenv("FINBRIDGE_SOCKET","/run/llmchat-fin/bridge.sock"),
@@ -224,7 +226,7 @@ class Integration:
             return True  # Legacy Swift works until handshake. Finance stays unavailable.
         return self.turns.owns("swift",str(request.id),token)
 
-    def execute(self,job,allowed,mark_sent):
+    def execute(self,job,allowed,mark_sent,*,delete_chat=False):
         from dataclasses import replace
         worker = self.worker
         if not self.idle() or not allowed():
@@ -247,7 +249,7 @@ class Integration:
                    "deepThink":job.deep_think,"webSearch":False,"attachmentNames":names}
         def make(action,values=payload):
             return replace(self.request_parser(values, action), source="stateless",
-                           attachments_in_ram=bool(self.enabled or self.clients))
+                           attachments_in_ram=bool(self.enabled or self.clients), delete_chat=delete_chat)
         prepare = make("prepare")
         def watch():
             while not stop.wait(.2):
